@@ -1,15 +1,12 @@
 """
-Star Cineplex ticket availability watcher (config-file edition).
+Star Cineplex ticket availability watcher (config-file edition, with debugging).
 
-Reads what to watch for (movie title, venue, date) from config.json
-instead of hardcoded values or env vars -- so you can update what you're
-watching just by editing that one file, without touching any code.
+Reads what to watch for (movie title, venue, date) from config.json.
+Only TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are secrets/env vars.
 
-Only TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID stay as secrets/env vars,
-since those shouldn't be committed to the repo.
-
-Supports watching multiple movie/venue/date combos at once -- just add
-more entries to the "watches" list in config.json.
+If a venue link or date cell can't be found, this saves a screenshot and
+the page HTML to ./debug/ so you can see exactly what the page looked like
+at that moment (uploaded as a GitHub Actions artifact -- see workflow).
 """
 
 import os
@@ -28,7 +25,18 @@ TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 LOGIN_URL = "https://ticket.cineplexbd.com/login"
+HOME_URL = "https://ticket.cineplexbd.com/home"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug")
+
+# A realistic desktop viewport + user agent -- headless browsers sometimes
+# get a different default viewport than what you saw while recording, which
+# can trigger a different (e.g. mobile) layout where elements don't match.
+VIEWPORT = {"width": 1366, "height": 900}
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 
 
 def load_watches() -> list[dict]:
@@ -39,12 +47,10 @@ def load_watches() -> list[dict]:
     if not watches:
         raise ValueError("config.json has no entries under 'watches'.")
 
-    # Parse each "YYYY-MM-DD" date into a month name + day number, since
-    # that's what we need to click the right cell in the date picker.
     for w in watches:
         d = datetime.date.fromisoformat(w["date"])
-        w["_month_name"] = d.strftime("%B")   # e.g. "July"
-        w["_day"] = str(d.day)                # e.g. "31"
+        w["_month_name"] = d.strftime("%B")
+        w["_day"] = str(d.day)
 
     return watches
 
@@ -55,24 +61,51 @@ def send_telegram_message(text: str) -> None:
     resp.raise_for_status()
 
 
+def save_debug(page, label: str) -> None:
+    """Save a screenshot + HTML dump so we can see what actually rendered."""
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+    safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+    screenshot_path = os.path.join(DEBUG_DIR, f"{safe_label}.png")
+    html_path = os.path.join(DEBUG_DIR, f"{safe_label}.html")
+    try:
+        page.screenshot(path=screenshot_path, full_page=True)
+    except Exception as e:
+        log.warning(f"Could not save screenshot for {label}: {e}")
+    try:
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(page.content())
+    except Exception as e:
+        log.warning(f"Could not save HTML for {label}: {e}")
+    log.info(f"Saved debug artifacts: {screenshot_path}, {html_path}")
+
+
 def check_one(page, watch: dict) -> bool:
-    """
-    Runs the recorded flow (select venue -> select date) for a single watch
-    entry, using a page that's already past guest login. Returns True if
-    the movie looks bookable on that date.
-    """
-    page.goto("https://ticket.cineplexbd.com/home")
-    page.get_by_role("link", name=watch["venue_link_text"]).click()
+    page.goto(HOME_URL, wait_until="networkidle")
+    page.wait_for_timeout(1500)
+
+    venue_locator = page.get_by_role("link", name=watch["venue_link_text"])
+    try:
+        venue_locator.click(timeout=15000)
+    except Exception:
+        save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
+        raise
+
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(1000)
 
     page.locator("#datePicker").click()
     date_cell = page.get_by_role(
         "gridcell",
         name=re.compile(f"{watch['_month_name']} {watch['_day']}(st|nd|rd|th)?\\b"),
     )
-    date_cell.click()
+    try:
+        date_cell.click(timeout=15000)
+    except Exception:
+        save_debug(page, f"date_not_found_{watch['date']}")
+        raise
 
     page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(2000)  # small buffer for client-side rendering
+    page.wait_for_timeout(2000)
 
     content = page.content()
 
@@ -80,10 +113,6 @@ def check_one(page, watch: dict) -> bool:
         log.info(f"[{watch['movie']} / {watch['date']}] not listed yet.")
         return False
 
-    # Heuristic: a listed movie isn't necessarily bookable yet (Star Cineplex
-    # often shows upcoming titles before seats open). Refine this if it
-    # misfires, based on what actually appears near the movie's booking
-    # button/badge in `content`.
     lowered = content.lower()
     looks_bookable = "book" in lowered and "coming soon" not in lowered
     log.info(f"[{watch['movie']} / {watch['date']}] listed, bookable={looks_bookable}")
@@ -96,12 +125,20 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
+        context = browser.new_context(viewport=VIEWPORT, user_agent=USER_AGENT)
         page = context.new_page()
 
-        # Guest login once; the session should carry across venue checks
-        page.goto(LOGIN_URL)
-        page.get_by_role("button", name="Guest Login").click()
+        page.goto(LOGIN_URL, wait_until="networkidle")
+        page.wait_for_timeout(1000)
+
+        try:
+            page.get_by_role("button", name="Guest Login").click(timeout=15000)
+        except Exception:
+            save_debug(page, "guest_login_button_not_found")
+            raise
+
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(1500)
 
         for watch in watches:
             try:
@@ -115,7 +152,7 @@ def main():
                 msg = (
                     f"🎬 '{watch['movie']}' looks bookable at a venue matching "
                     f"'{watch['venue_link_text']}' on {watch['date']}!\n"
-                    f"https://ticket.cineplexbd.com/home"
+                    f"{HOME_URL}"
                 )
                 log.info(msg)
                 send_telegram_message(msg)
