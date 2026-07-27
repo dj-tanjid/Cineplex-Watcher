@@ -15,13 +15,13 @@
 
   "watches": [
     {
-      "movie": "Time Hoppers",
-      "venue_link_text": "Star Cineplex, SKS Tower, Mohakhali",
+      "movie": "Billie Eilish",
+      "venue_link_text": "Bashundhara Shopping Mall, Panthapath",
       "date": "2026-07-29"
     },
     {
       "movie": "Time Hoppers",
-      "venue_link_text": "Sony Square, Mirpur",
+      "venue_link_text": "Shimanto Shambhar, Dhanmondi",
       "date": "2026-07-28"
     },
     {
@@ -31,12 +31,12 @@
     },
     {
       "movie": "Billie Eilish: Hit Me Hard and Soft",
-      "venue_link_text": "Bashundhara Shopping Mall, Panthapath",
+      "venue_link_text": "Sony Square, Mirpur",
       "date": "2026-07-29"
     },
     {
       "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Shimanto Shambhar, Dhanmondi",
+      "venue_link_text": "Centrepoint, Uttara",
       "date": "2026-07-31"
     }
   ]
