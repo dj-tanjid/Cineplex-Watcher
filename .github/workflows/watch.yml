@@ -2,8 +2,10 @@ name: Cineplex Watcher
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
-  workflow_dispatch:
+    - cron: "*/15 * * * *"   # Backup native trigger
+  repository_dispatch:
+    types: [run-watcher]     # External trigger
+  workflow_dispatch:          # Manual UI trigger
   
 jobs:
   check:
