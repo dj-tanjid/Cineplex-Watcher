@@ -3,7 +3,7 @@ name: Cineplex Watcher
 on:
   workflow_dispatch:     # lets you click "Run workflow" manually to test
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minuts -- adjust as needed
+    - cron: "*/15 * * * *"   # every 10 minuts -- adjust as needed
     
 jobs:
   check:
