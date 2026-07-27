@@ -3,7 +3,7 @@
 
   "_venue_reference": {
     "Bashundhara City, Panthapath": "Bashundhara Shopping Mall, Panthapath",
-    "Dhanmondi 2": "Shimanto Shambhar, Dhanmondi 2",
+    "Dhanmondi 2": "Shimanto Shambhar, Dhanmondi",
     "Mohakhali": "Star Cineplex, SKS Tower, Mohakhali",
     "Mirpur": "Sony Square, Mirpur",
     "Bijoy Sarani": "Bangladesh Military Museum, Bijoy Shoroni",
@@ -26,7 +26,7 @@
     },
     {
       "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Shimanto Shambhar, Dhanmondi 2",
+      "venue_link_text": "Shimanto Shambhar, Dhanmondi",
       "date": "2026-07-31"
     }
   ]

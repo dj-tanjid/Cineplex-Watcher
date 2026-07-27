@@ -79,13 +79,47 @@ def save_debug(page, label: str) -> None:
     log.info(f"Saved debug artifacts: {screenshot_path}, {html_path}")
 
 
+def select_venue(page, venue_text: str) -> None:
+    """
+    Click through to a venue, using the pattern seen in the latest Playwright
+    recording: the venue name shows up as more than one clickable link while
+    the #location_modal dialog is open (an icon+text link and a plain-text
+    link), and it can take more than one click on that name before the modal
+    actually closes. Previously we clicked once and moved on, which left the
+    modal open and blocking later clicks (e.g. on #datePicker) -- that's the
+    "location_modal ... intercepts pointer events" failure in the debug log.
+
+    This clicks the venue link repeatedly (re-querying each time, since the
+    DOM under the modal changes between clicks) until #location_modal is
+    actually hidden, instead of assuming one click is enough.
+    """
+    modal = page.locator("#location_modal")
+    venue_link = page.get_by_role("link", name=venue_text).first
+
+    for attempt in range(4):
+        # If the modal isn't open/visible anymore, we're done.
+        if modal.count() == 0 or not modal.is_visible():
+            return
+        try:
+            venue_link.click(timeout=8000)
+        except Exception:
+            if attempt == 3:
+                raise
+        # Give the click's JS handler / modal-close animation a moment,
+        # then re-check instead of assuming success.
+        page.wait_for_timeout(600)
+
+    # Final explicit wait -- surfaces a clear timeout error (caught by the
+    # caller, which saves debug artifacts) if the modal is still stuck open.
+    modal.wait_for(state="hidden", timeout=10000)
+
+
 def check_one(page, watch: dict) -> bool:
     page.goto(HOME_URL, wait_until="networkidle")
     page.wait_for_timeout(1500)
 
-    venue_locator = page.get_by_role("link", name=watch["venue_link_text"])
     try:
-        venue_locator.click(timeout=15000)
+        select_venue(page, watch["venue_link_text"])
     except Exception:
         save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
         raise
