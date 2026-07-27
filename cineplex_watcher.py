@@ -32,7 +32,7 @@ DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug")
 # A realistic desktop viewport + user agent -- headless browsers sometimes
 # get a different default viewport than what you saw while recording, which
 # can trigger a different (e.g. mobile) layout where elements don't match.
-VIEWPORT = {"width": 1366, "height": 900}
+VIEWPORT = {"width": 1920, "height": 1080}
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
