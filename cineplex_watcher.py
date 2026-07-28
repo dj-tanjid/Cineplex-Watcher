@@ -96,15 +96,29 @@ def select_venue(page, venue_text: str) -> None:
     modal = page.locator("#location_modal")
     venue_link = page.get_by_role("link", name=venue_text).first
 
+    # On a cold page load the modal can still be mid fade-in when we get
+    # here -- Playwright reports the link inside it as "visible", but the
+    # still-transitioning dialog container intercepts the click anyway.
+    # Give it a moment to settle before the first attempt.
+    if modal.count() and modal.is_visible():
+        page.wait_for_timeout(1000)
+
     for attempt in range(4):
         # If the modal isn't open/visible anymore, we're done.
         if modal.count() == 0 or not modal.is_visible():
             return
         try:
-            venue_link.click(timeout=8000)
+            venue_link.click(timeout=5000)
         except Exception:
-            if attempt == 3:
-                raise
+            # Fall back to a forced click, which skips Playwright's
+            # "element receives pointer events" check -- useful for exactly
+            # this case, where a fading-in modal is briefly (and wrongly)
+            # reported as intercepting the click.
+            try:
+                venue_link.click(timeout=5000, force=True)
+            except Exception:
+                if attempt == 3:
+                    raise
         # Give the click's JS handler / modal-close animation a moment,
         # then re-check instead of assuming success.
         page.wait_for_timeout(600)
@@ -118,11 +132,25 @@ def check_one(page, watch: dict) -> bool:
     page.goto(HOME_URL, wait_until="networkidle")
     page.wait_for_timeout(1500)
 
+    # The location modal occasionally gets stuck mid-animation on a cold
+    # page load (seen intermittently -- the very same selector works fine
+    # on a later watch in the same run). Retrying in place doesn't help
+    # since the click keeps landing in that same stuck window, so give it
+    # one full fresh reload + retry before giving up.
     try:
         select_venue(page, watch["venue_link_text"])
     except Exception:
-        save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
-        raise
+        log.warning(
+            f"Venue selection stuck for {watch['venue_link_text']!r}, "
+            "reloading and retrying once."
+        )
+        try:
+            page.goto(HOME_URL, wait_until="networkidle")
+            page.wait_for_timeout(2000)
+            select_venue(page, watch["venue_link_text"])
+        except Exception:
+            save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
+            raise
 
     page.wait_for_load_state("networkidle")
     page.wait_for_timeout(1000)
