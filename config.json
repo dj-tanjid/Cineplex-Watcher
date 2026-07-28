@@ -15,11 +15,6 @@
 
   "watches": [
     {
-      "movie": "Evil Dead Burn",
-      "venue_link_text": "Bashundhara Shopping Mall, Panthapath",
-      "date": "2026-07-29"
-    },
-    {
       "movie": "Spider-Man: Brand New Day",
       "venue_link_text": "Bashundhara Shopping Mall, Panthapath",
       "date": "2026-07-30"
@@ -93,11 +88,6 @@
       "movie": "Spider-Man: Brand New Day",
       "venue_link_text": "Centrepoint, Uttara",
       "date": "2026-08-01"
-    },
-    {
-      "movie": "Billie Eilish: Hit Me Hard and Soft",
-      "venue_link_text": "Star Cineplex, SKS Tower, Mohakhali",
-      "date": "2026-07-29"
     }
   ]
 }
