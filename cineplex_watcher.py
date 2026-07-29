@@ -28,6 +28,10 @@ LOGIN_URL = "https://ticket.cineplexbd.com/login"
 HOME_URL = "https://ticket.cineplexbd.com/home"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug")
+# Cookies/session saved here after a successful login, so the next run can
+# skip guest-login entirely if the session is still valid -- see main().
+# The workflow caches this file between runs (see watch.yml).
+STORAGE_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_state.json")
 
 # A realistic desktop viewport + user agent -- headless browsers sometimes
 # get a different default viewport than what you saw while recording, which
@@ -95,31 +99,46 @@ def ensure_logged_in(page) -> None:
     error. Previously nothing checked for this, so the script would sail on
     and time out much later on #datePicker, with a debug dump that turned
     out to just be a screenshot of the login form.
+
+    Confirmed from a captured debug dump: after clicking "Guest Login", the
+    site shows a spinner overlay on the form and disables both buttons while
+    it processes the request server-side -- this can take a while under
+    load. A short wait_for_url timeout was giving up mid-spinner, not
+    because anything was broken. So: wait generously for the redirect, and
+    if that's still not enough, do one clean retry from scratch.
     """
     if not is_login_page(page):
         return
 
-    log.warning("Landed on the login page -- (re)doing guest login.")
-    page.goto(LOGIN_URL, wait_until="domcontentloaded")
-    page.wait_for_timeout(1000)
+    for attempt in range(2):
+        log.warning("Landed on the login page -- (re)doing guest login.")
+        page.goto(LOGIN_URL, wait_until="domcontentloaded")
+        page.wait_for_timeout(1500)
 
-    try:
-        page.get_by_role("button", name="Guest Login").click(timeout=15000)
-    except Exception:
-        save_debug(page, "guest_login_button_not_found")
-        raise
+        try:
+            page.get_by_role("button", name="Guest Login").click(timeout=30000)
+        except Exception:
+            if attempt == 1:
+                save_debug(page, "guest_login_button_not_found")
+                raise
+            continue
 
-    # Don't just wait a fixed amount of time and hope -- explicitly wait for
-    # the URL to actually move off /login, since that's the thing that was
-    # silently failing.
-    try:
-        page.wait_for_url(lambda url: "login" not in url.lower(), timeout=20000)
-    except Exception:
-        save_debug(page, "guest_login_did_not_leave_login_page")
-        raise RuntimeError("Guest login click did not navigate away from /login")
+        # The site shows a spinner and disables the buttons while it
+        # processes the guest-login request server-side -- this can take
+        # a while under load, so give it a generous window rather than
+        # assuming a quick redirect.
+        try:
+            page.wait_for_url(lambda url: "login" not in url.lower(), timeout=60000)
+        except Exception:
+            if attempt == 1:
+                save_debug(page, "guest_login_did_not_leave_login_page")
+                raise RuntimeError("Guest login click did not navigate away from /login")
+            log.warning("Guest login still stuck after 60s, retrying from scratch.")
+            continue
 
-    page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(1500)
+        page.wait_for_load_state("domcontentloaded")
+        page.wait_for_timeout(1500)
+        return
 
 
 def select_venue(page, venue_text: str) -> None:
@@ -259,17 +278,40 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(viewport=VIEWPORT, user_agent=USER_AGENT)
+
+        # Reuse the saved login session if we have one, so most runs can
+        # skip guest-login entirely instead of creating a fresh guest
+        # account every 10 minutes.
+        if os.path.exists(STORAGE_STATE_PATH):
+            log.info("Reusing saved session from storage_state.json.")
+            context = browser.new_context(
+                viewport=VIEWPORT, user_agent=USER_AGENT, storage_state=STORAGE_STATE_PATH
+            )
+        else:
+            context = browser.new_context(viewport=VIEWPORT, user_agent=USER_AGENT)
+
         page = context.new_page()
 
         try:
-            page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            # Try going straight to the home page first -- if the saved
+            # session is still valid this avoids a login round-trip
+            # entirely. ensure_logged_in() falls back to a fresh guest
+            # login only if we actually land on /login (expired/missing
+            # session), same check it already does elsewhere in the script.
+            page.goto(HOME_URL, wait_until="domcontentloaded")
             page.wait_for_timeout(1000)
             ensure_logged_in(page)
         except Exception:
             save_debug(page, "initial_login_failed")
             browser.close()
             raise
+
+        # Save the (possibly fresh) session now so later steps' failures
+        # don't cost us a session we already have.
+        try:
+            context.storage_state(path=STORAGE_STATE_PATH)
+        except Exception:
+            log.warning("Could not save session state to storage_state.json.")
 
         for watch in watches:
             try:
@@ -287,6 +329,11 @@ def main():
                 )
                 log.info(msg)
                 send_telegram_message(msg)
+
+        try:
+            context.storage_state(path=STORAGE_STATE_PATH)
+        except Exception:
+            log.warning("Could not save session state to storage_state.json.")
 
         browser.close()
 
