@@ -79,6 +79,49 @@ def save_debug(page, label: str) -> None:
     log.info(f"Saved debug artifacts: {screenshot_path}, {html_path}")
 
 
+def is_login_page(page) -> bool:
+    """True if we've ended up on /login instead of the page we expected --
+    e.g. because the guest session expired or was never established."""
+    if "login" in page.url.lower():
+        return True
+    return page.get_by_role("button", name="Guest Login").count() > 0
+
+
+def ensure_logged_in(page) -> None:
+    """
+    Make sure we're actually past the login page before doing anything else.
+    Guest sessions on this site can apparently fail to establish (or expire)
+    silently -- page.goto(HOME_URL) then just serves /login again with no
+    error. Previously nothing checked for this, so the script would sail on
+    and time out much later on #datePicker, with a debug dump that turned
+    out to just be a screenshot of the login form.
+    """
+    if not is_login_page(page):
+        return
+
+    log.warning("Landed on the login page -- (re)doing guest login.")
+    page.goto(LOGIN_URL, wait_until="networkidle")
+    page.wait_for_timeout(1000)
+
+    try:
+        page.get_by_role("button", name="Guest Login").click(timeout=15000)
+    except Exception:
+        save_debug(page, "guest_login_button_not_found")
+        raise
+
+    # Don't just wait a fixed amount of time and hope -- explicitly wait for
+    # the URL to actually move off /login, since that's the thing that was
+    # silently failing.
+    try:
+        page.wait_for_url(lambda url: "login" not in url.lower(), timeout=20000)
+    except Exception:
+        save_debug(page, "guest_login_did_not_leave_login_page")
+        raise RuntimeError("Guest login click did not navigate away from /login")
+
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(1500)
+
+
 def select_venue(page, venue_text: str) -> None:
     """
     Click through to a venue, using the pattern seen in the latest Playwright
@@ -93,6 +136,14 @@ def select_venue(page, venue_text: str) -> None:
     DOM under the modal changes between clicks) until #location_modal is
     actually hidden, instead of assuming one click is enough.
     """
+    if is_login_page(page):
+        # Previously, "no modal present" was treated as "venue already
+        # selected, nothing to do" -- which was also true on the login page,
+        # causing this to silently no-op and hand off to a #datePicker click
+        # that could never succeed. Fail loudly instead so the caller can
+        # re-login and retry.
+        raise RuntimeError("select_venue called while on the login page")
+
     modal = page.locator("#location_modal")
     venue_link = page.get_by_role("link", name=venue_text).first
 
@@ -131,6 +182,7 @@ def select_venue(page, venue_text: str) -> None:
 def check_one(page, watch: dict) -> bool:
     page.goto(HOME_URL, wait_until="networkidle")
     page.wait_for_timeout(1500)
+    ensure_logged_in(page)
 
     # The location modal occasionally gets stuck mid-animation on a cold
     # page load (seen intermittently -- the very same selector works fine
@@ -147,6 +199,7 @@ def check_one(page, watch: dict) -> bool:
         try:
             page.goto(HOME_URL, wait_until="networkidle")
             page.wait_for_timeout(2000)
+            ensure_logged_in(page)
             select_venue(page, watch["venue_link_text"])
         except Exception:
             save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
@@ -211,15 +264,7 @@ def main():
 
         page.goto(LOGIN_URL, wait_until="networkidle")
         page.wait_for_timeout(1000)
-
-        try:
-            page.get_by_role("button", name="Guest Login").click(timeout=15000)
-        except Exception:
-            save_debug(page, "guest_login_button_not_found")
-            raise
-
-        page.wait_for_load_state("networkidle")
-        page.wait_for_timeout(1500)
+        ensure_logged_in(page)
 
         for watch in watches:
             try:
