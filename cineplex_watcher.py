@@ -155,7 +155,26 @@ def check_one(page, watch: dict) -> bool:
     page.wait_for_load_state("networkidle")
     page.wait_for_timeout(1000)
 
-    page.locator("#datePicker").click()
+    date_picker = page.locator("#datePicker")
+    try:
+        date_picker.wait_for(state="visible", timeout=20000)
+        date_picker.click(timeout=15000)
+    except Exception:
+        # Could be genuine site slowness (per report: "high traffic") rather
+        # than a broken selector -- give it one settle-and-retry before
+        # treating it as a real failure and saving debug artifacts.
+        log.warning(
+            f"#datePicker not ready for {watch['venue_link_text']!r}, "
+            "waiting and retrying once."
+        )
+        try:
+            page.wait_for_timeout(5000)
+            date_picker.wait_for(state="visible", timeout=15000)
+            date_picker.click(timeout=15000)
+        except Exception:
+            save_debug(page, f"datepicker_not_found_{watch['venue_link_text']}_{watch['date']}")
+            raise
+
     date_cell = page.get_by_role(
         "gridcell",
         name=re.compile(f"{watch['_month_name']} {watch['_day']}(st|nd|rd|th)?\\b"),
