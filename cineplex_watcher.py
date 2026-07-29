@@ -32,7 +32,6 @@ BROWSER_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bro
 
 VIEWPORT = {"width": 1920, "height": 1080}
 
-# Realistic agents to cycle through, mimicking the logic in utils.sh
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -164,13 +163,13 @@ def check_one(page, watch: dict) -> bool:
 
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(1000)
-    date_picker = page.locator("#datePicker")
     
+    date_picker = page.locator("#datePicker")
     try:
         date_picker.wait_for(state="visible", timeout=20000)
         date_picker.click(timeout=15000)
     except Exception:
-        log.warning(f"#datePicker not ready for {watch['venue_link_text']!r}, waiting and retrying once.")
+        log.warning(f"#datePicker not ready for {watch['venue_link_text']!r}, retrying once.")
         try:
             page.wait_for_timeout(5000)
             date_picker.wait_for(state="visible", timeout=15000)
@@ -179,15 +178,75 @@ def check_one(page, watch: dict) -> bool:
             save_debug(page, f"datepicker_not_found_{watch['venue_link_text']}_{watch['date']}")
             raise
 
-    date_cell = page.get_by_role(
-        "gridcell",
-        name=re.compile(f"{watch['_month_name']} {watch['_day']}(st|nd|rd|th)?\\b"),
+    page.wait_for_timeout(1500)  # Allow calendar widget time to fully animate and render
+
+    # ---- ROBUST DATE SELECTION LOGIC ----
+    month_name = watch['_month_name']
+    month_short = month_name[:3]
+    day = watch['_day']
+    
+    # Regex handles varying structures: "August 2", "Aug 02", "02 August", etc.
+    pattern = re.compile(
+        rf"({month_name}|{month_short}).*?\b0?{day}\b|\b0?{day}\b.*?({month_name}|{month_short})", 
+        re.IGNORECASE
     )
-    try:
-        date_cell.click(timeout=15000)
-    except Exception:
+    
+    date_cell = page.get_by_role("gridcell", name=pattern)
+    
+    # If the date isn't visible, we are likely looking at the wrong month view. Navigate forward.
+    if date_cell.count() == 0 or not date_cell.first.is_visible():
+        log.info(f"Date {watch['date']} not immediately visible. Attempting to click 'Next Month'.")
+        next_btn = page.locator(".next, th.next, .flatpickr-next-month, [aria-label*='Next'], [title*='Next'], .datepicker-next")
+        for i in range(next_btn.count()):
+            if next_btn.nth(i).is_visible():
+                next_btn.nth(i).click(force=True)
+                page.wait_for_timeout(1000)
+                break
+                
+    # Fallback #1: Calendar might not use ARIA roles. Search by data attributes or title tags.
+    if date_cell.count() == 0 or not date_cell.first.is_visible():
+        log.info("Trying fallback date locators.")
+        fallback = page.locator(
+            f"[data-date='{watch['date']}'], "
+            f"td[title*='{month_short}'][title*='{day}'], "
+            f"td[aria-label*='{month_short}'][aria-label*='{day}']"
+        )
+        if fallback.count() > 0:
+            date_cell = fallback
+
+    clicked = False
+    
+    # Attempt to click standard or fallback cell
+    if date_cell.count() > 0:
+        for i in range(date_cell.count()):
+            if date_cell.nth(i).is_visible():
+                try:
+                    date_cell.nth(i).click(timeout=5000)
+                    clicked = True
+                    break
+                except Exception:
+                    pass
+
+    # Fallback #2: Pure text search. Risky, but grabs the correct day text ignoring surrounding structure.
+    if not clicked:
+        log.info("Trying desperate exact-day-text fallback...")
+        desperate = page.locator("td, .day, .flatpickr-day, .datepicker-cell").filter(has_text=re.compile(rf"^0?{day}$"))
+        for i in range(desperate.count()):
+            el = desperate.nth(i)
+            if el.is_visible():
+                classes = el.get_attribute("class") or ""
+                # Avoid clicking muted/disabled cells representing the previous/next month overlap
+                if "old" not in classes and "prev" not in classes and "disabled" not in classes and "muted" not in classes:
+                    try:
+                        el.click(timeout=5000, force=True)
+                        clicked = True
+                        break
+                    except Exception:
+                        pass
+
+    if not clicked:
         save_debug(page, f"date_not_found_{watch['date']}")
-        raise
+        raise RuntimeError(f"Could not find or click the date cell for {watch['date']}")
 
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2000)
@@ -206,7 +265,6 @@ def main():
     watches = load_watches()
     any_errors = False
     
-    # Check for cached browser configuration to maintain fingerprint consistency
     current_ua = random.choice(USER_AGENTS)
     if os.path.exists(BROWSER_CFG_PATH):
         try:
@@ -217,8 +275,6 @@ def main():
             pass
 
     with sync_playwright() as p:
-        # Crucial: Headless is False. Cloudflare instantly blocks headless browsers.
-        # Xvfb handles the display rendering in the background on GitHub Actions.
         browser = p.chromium.launch(
             headless=False, 
             args=["--disable-blink-features=AutomationControlled"]
@@ -234,8 +290,6 @@ def main():
             context_args["storage_state"] = STORAGE_STATE_PATH
 
         context = browser.new_context(**context_args)
-        
-        # Apply Playwright Stealth using the context manager API
         Stealth().apply_stealth_sync(context)
         page = context.new_page()
 
@@ -245,14 +299,12 @@ def main():
             page.wait_for_timeout(1000)
             ensure_logged_in(page)
             
-            # If we successfully bypassed Cloudflare & logged in, save the working browser setup
             with open(BROWSER_CFG_PATH, "w") as f:
                 json.dump({"user_agent": current_ua}, f)
         except Exception:
             save_debug(page, "initial_login_failed")
             browser.close()
             
-            # Clear bad cache if it triggered a block
             if os.path.exists(BROWSER_CFG_PATH):
                 os.remove(BROWSER_CFG_PATH)
             raise
@@ -291,4 +343,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+                    
