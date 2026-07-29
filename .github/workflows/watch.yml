@@ -25,10 +25,13 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-browsers-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
-      - name: Cache login session
+      - name: Cache login & browser session
         uses: actions/cache@v4
         with:
-          path: storage_state.json
+          # Caches both cookies and the successful browser fingerprint
+          path: |
+            storage_state.json
+            browser_cfg.json
           key: cineplex-session-${{ github.run_id }}
           restore-keys: |
             cineplex-session-
@@ -44,7 +47,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        # Runs the script inside a virtual display
+        # xvfb-run creates a virtual display so headless=False can run on a server
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
 
       - name: Upload debug artifacts
@@ -55,3 +58,4 @@ jobs:
           path: debug/
           if-no-files-found: ignore
           retention-days: 7
+          
