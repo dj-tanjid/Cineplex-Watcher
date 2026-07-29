@@ -2,10 +2,10 @@ name: Cineplex Watcher
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # Backup native trigger
+    - cron: "7,22,37,52 * * * *"   # Off-peak interval
   repository_dispatch:
-    types: [run-watcher]     # External trigger
-  workflow_dispatch:          # Manual UI trigger
+    types: [run-watcher]
+  workflow_dispatch:
 
 jobs:
   check:
@@ -19,21 +19,12 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      # Caches the downloaded Chromium binary itself. `playwright install`
-      # below still runs every time (it's what applies apt system deps,
-      # which this cache doesn't cover), but it detects the browser is
-      # already present here and skips the ~150MB re-download.
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-browsers-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
-      # Caches the logged-in session (cookies/local storage) so most runs
-      # can skip guest-login entirely instead of creating a fresh guest
-      # account every 10 minutes. Uses a rotating key (this run's ID) with
-      # a prefix restore-key so it always restores the most recent saved
-      # session, then saves an updated one at the end of this run.
       - name: Cache login session
         uses: actions/cache@v4
         with:
@@ -44,6 +35,8 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
@@ -51,7 +44,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python cineplex_watcher.py
+        # Runs the script inside a virtual display
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
 
       - name: Upload debug artifacts
         if: always()
