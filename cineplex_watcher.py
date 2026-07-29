@@ -181,72 +181,73 @@ def check_one(page, watch: dict) -> bool:
     page.wait_for_timeout(1500)  # Allow calendar widget time to fully animate and render
 
     # ---- ROBUST DATE SELECTION LOGIC ----
+    day = watch['_day']
+    target_date_str = watch['date']
     month_name = watch['_month_name']
     month_short = month_name[:3]
-    day = watch['_day']
     
-    # Regex handles varying structures: "August 2", "Aug 02", "02 August", etc.
-    pattern = re.compile(
-        rf"({month_name}|{month_short}).*?\b0?{day}\b|\b0?{day}\b.*?({month_name}|{month_short})", 
-        re.IGNORECASE
-    )
+    clicked = False
     
-    date_cell = page.get_by_role("gridcell", name=pattern)
-    
-    # If the date isn't visible, we are likely looking at the wrong month view. Navigate forward.
-    if date_cell.count() == 0 or not date_cell.first.is_visible():
-        log.info(f"Date {watch['date']} not immediately visible. Attempting to click 'Next Month'.")
+    # Try up to 3 month-navigations
+    for month_attempt in range(3):
+        # Strategy A: data-date attribute (Highest precision if present)
+        attr_cell = page.locator(f"[data-date='{target_date_str}'], [data-date='{target_date_str.replace('-', '/')}']")
+        for i in range(attr_cell.count()):
+            el = attr_cell.nth(i)
+            if el.is_visible() and "disabled" not in (el.get_attribute("class") or ""):
+                try:
+                    el.click(timeout=3000, force=True)
+                    clicked = True
+                    break
+                except: pass
+        if clicked: break
+        
+        # Strategy B: ARIA labels
+        pattern = re.compile(rf"({month_name}|{month_short}).*?\b0?{day}\b|\b0?{day}\b.*?({month_name}|{month_short})", re.IGNORECASE)
+        aria_cell = page.get_by_role("gridcell", name=pattern)
+        for i in range(aria_cell.count()):
+            el = aria_cell.nth(i)
+            if el.is_visible() and "disabled" not in (el.get_attribute("class") or ""):
+                try:
+                    el.click(timeout=3000, force=True)
+                    clicked = True
+                    break
+                except: pass
+        if clicked: break
+
+        # Strategy C: Exact text match on common cell classes
+        text_cells = page.locator("td, .day, .flatpickr-day, .datepicker-cell").filter(has_text=re.compile(rf"^0?{day}$"))
+        for i in range(text_cells.count()):
+            el = text_cells.nth(i)
+            if el.is_visible():
+                classes = el.get_attribute("class") or ""
+                # Skip past/disabled dates.
+                if "disabled" in classes or "old" in classes or "prev" in classes or "muted" in classes:
+                    continue
+                try:
+                    el.click(timeout=3000, force=True)
+                    clicked = True
+                    break
+                except: pass
+        if clicked: break
+
+        # If not clicked, advance the month and retry
         next_btn = page.locator(".next, th.next, .flatpickr-next-month, [aria-label*='Next'], [title*='Next'], .datepicker-next")
+        btn_clicked = False
         for i in range(next_btn.count()):
             if next_btn.nth(i).is_visible():
                 next_btn.nth(i).click(force=True)
-                page.wait_for_timeout(1000)
+                page.wait_for_timeout(1000) # Wait for slide animation
+                btn_clicked = True
                 break
-                
-    # Fallback #1: Calendar might not use ARIA roles. Search by data attributes or title tags.
-    if date_cell.count() == 0 or not date_cell.first.is_visible():
-        log.info("Trying fallback date locators.")
-        fallback = page.locator(
-            f"[data-date='{watch['date']}'], "
-            f"td[title*='{month_short}'][title*='{day}'], "
-            f"td[aria-label*='{month_short}'][aria-label*='{day}']"
-        )
-        if fallback.count() > 0:
-            date_cell = fallback
+        
+        if not btn_clicked:
+            break # No 'Next' button available
 
-    clicked = False
-    
-    # Attempt to click standard or fallback cell
-    if date_cell.count() > 0:
-        for i in range(date_cell.count()):
-            if date_cell.nth(i).is_visible():
-                try:
-                    date_cell.nth(i).click(timeout=5000)
-                    clicked = True
-                    break
-                except Exception:
-                    pass
-
-    # Fallback #2: Pure text search. Risky, but grabs the correct day text ignoring surrounding structure.
+    # FIX: Don't crash if the date isn't open yet. Just log it and move to the next venue.
     if not clicked:
-        log.info("Trying desperate exact-day-text fallback...")
-        desperate = page.locator("td, .day, .flatpickr-day, .datepicker-cell").filter(has_text=re.compile(rf"^0?{day}$"))
-        for i in range(desperate.count()):
-            el = desperate.nth(i)
-            if el.is_visible():
-                classes = el.get_attribute("class") or ""
-                # Avoid clicking muted/disabled cells representing the previous/next month overlap
-                if "old" not in classes and "prev" not in classes and "disabled" not in classes and "muted" not in classes:
-                    try:
-                        el.click(timeout=5000, force=True)
-                        clicked = True
-                        break
-                    except Exception:
-                        pass
-
-    if not clicked:
-        save_debug(page, f"date_not_found_{watch['date']}")
-        raise RuntimeError(f"Could not find or click the date cell for {watch['date']}")
+        log.info(f"[{watch['movie']} / {watch['date']}] Date cell missing or disabled. Not bookable yet.")
+        return False
 
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2000)
@@ -343,4 +344,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-                    
+    
