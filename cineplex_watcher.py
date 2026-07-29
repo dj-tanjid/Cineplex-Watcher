@@ -162,91 +162,25 @@ def check_one(page, watch: dict) -> bool:
             raise
 
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(2000) # Give buttons time to render
     
-    date_picker = page.locator("#datePicker")
-    try:
-        date_picker.wait_for(state="visible", timeout=20000)
-        date_picker.click(timeout=15000)
-    except Exception:
-        log.warning(f"#datePicker not ready for {watch['venue_link_text']!r}, retrying once.")
-        try:
-            page.wait_for_timeout(5000)
-            date_picker.wait_for(state="visible", timeout=15000)
-            date_picker.click(timeout=15000)
-        except Exception:
-            save_debug(page, f"datepicker_not_found_{watch['venue_link_text']}_{watch['date']}")
-            raise
-
-    page.wait_for_timeout(1500)  # Allow calendar widget time to fully animate and render
-
-    # ---- ROBUST DATE SELECTION LOGIC ----
+    # ---- SIMPLE DATE BUTTON SELECTION LOGIC ----
     day = watch['_day']
-    target_date_str = watch['date']
-    month_name = watch['_month_name']
-    month_short = month_name[:3]
+    month_short = watch['_month_name'][:3]
     
-    clicked = False
+    # Matches text like "1 Aug", "01 Aug", "Sat1 Aug", "Sat01 Aug" based on the DOM structure
+    pattern = re.compile(rf"0?{day}\s*{month_short}", re.IGNORECASE)
+    date_btn = page.get_by_text(pattern)
     
-    # Try up to 3 month-navigations
-    for month_attempt in range(3):
-        # Strategy A: data-date attribute (Highest precision if present)
-        attr_cell = page.locator(f"[data-date='{target_date_str}'], [data-date='{target_date_str.replace('-', '/')}']")
-        for i in range(attr_cell.count()):
-            el = attr_cell.nth(i)
-            if el.is_visible() and "disabled" not in (el.get_attribute("class") or ""):
-                try:
-                    el.click(timeout=3000, force=True)
-                    clicked = True
-                    break
-                except: pass
-        if clicked: break
-        
-        # Strategy B: ARIA labels
-        pattern = re.compile(rf"({month_name}|{month_short}).*?\b0?{day}\b|\b0?{day}\b.*?({month_name}|{month_short})", re.IGNORECASE)
-        aria_cell = page.get_by_role("gridcell", name=pattern)
-        for i in range(aria_cell.count()):
-            el = aria_cell.nth(i)
-            if el.is_visible() and "disabled" not in (el.get_attribute("class") or ""):
-                try:
-                    el.click(timeout=3000, force=True)
-                    clicked = True
-                    break
-                except: pass
-        if clicked: break
-
-        # Strategy C: Exact text match on common cell classes
-        text_cells = page.locator("td, .day, .flatpickr-day, .datepicker-cell").filter(has_text=re.compile(rf"^0?{day}$"))
-        for i in range(text_cells.count()):
-            el = text_cells.nth(i)
-            if el.is_visible():
-                classes = el.get_attribute("class") or ""
-                # Skip past/disabled dates.
-                if "disabled" in classes or "old" in classes or "prev" in classes or "muted" in classes:
-                    continue
-                try:
-                    el.click(timeout=3000, force=True)
-                    clicked = True
-                    break
-                except: pass
-        if clicked: break
-
-        # If not clicked, advance the month and retry
-        next_btn = page.locator(".next, th.next, .flatpickr-next-month, [aria-label*='Next'], [title*='Next'], .datepicker-next")
-        btn_clicked = False
-        for i in range(next_btn.count()):
-            if next_btn.nth(i).is_visible():
-                next_btn.nth(i).click(force=True)
-                page.wait_for_timeout(1000) # Wait for slide animation
-                btn_clicked = True
-                break
-        
-        if not btn_clicked:
-            break # No 'Next' button available
-
-    # FIX: Don't crash if the date isn't open yet. Just log it and move to the next venue.
-    if not clicked:
-        log.info(f"[{watch['movie']} / {watch['date']}] Date cell missing or disabled. Not bookable yet.")
+    if date_btn.count() > 0 and date_btn.first.is_visible():
+        try:
+            date_btn.first.click(timeout=5000)
+            log.info(f"Clicked direct date button for {watch['date']}")
+        except Exception as e:
+            log.warning(f"Found date button for {watch['date']} but couldn't click: {e}")
+            return False
+    else:
+        log.info(f"[{watch['movie']} / {watch['date']}] Date button not present on page. Not bookable yet.")
         return False
 
     page.wait_for_load_state("domcontentloaded")
@@ -344,4 +278,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
