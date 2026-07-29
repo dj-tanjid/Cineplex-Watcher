@@ -2,7 +2,7 @@ name: Cineplex Watcher
 
 on:
   schedule:
-    - cron: "5,20,35,50 * * * *"   # Off-peak interval
+    - cron: "5,15,25,35,45,55 * * * *"   # Off-peak interval
   repository_dispatch:
     types: [run-watcher]
   workflow_dispatch:
