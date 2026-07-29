@@ -1,8 +1,9 @@
 """
-Star Cineplex ticket availability watcher (config-file edition, with debugging).
+Star Cineplex ticket availability watcher (stealth edition).
 
-Reads what to watch for (movie title, venue, date) from config.json.
-Only TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are secrets/env vars.
+Reads what to watch for from config.json.
+Cycles through User-Agents if blocked, and caches the successful 
+browser environment to prevent triggering Cloudflare on every run.
 """
 
 import os
@@ -10,10 +11,11 @@ import re
 import sys
 import json
 import logging
+import random
 import datetime
 import requests
 from playwright.sync_api import sync_playwright
-from playwright_stealth import stealth_sync
+from playwright_stealth import Stealth
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("cineplex-watcher")
@@ -26,26 +28,28 @@ HOME_URL = "https://ticket.cineplexbd.com/home"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug")
 STORAGE_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_state.json")
+BROWSER_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_cfg.json")
 
 VIEWPORT = {"width": 1920, "height": 1080}
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+
+# Realistic agents to cycle through, mimicking the logic in utils.sh
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15"
+]
 
 def load_watches() -> list[dict]:
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         config = json.load(f)
-
     watches = config.get("watches", [])
     if not watches:
         raise ValueError("config.json has no entries under 'watches'.")
-
     for w in watches:
         d = datetime.date.fromisoformat(w["date"])
         w["_month_name"] = d.strftime("%B")
         w["_day"] = str(d.day)
-
     return watches
 
 def send_telegram_message(text: str) -> None:
@@ -74,9 +78,7 @@ def bypass_cloudflare(page) -> None:
     try:
         if "Just a moment" in page.title():
             log.info("Cloudflare challenge detected. Waiting for verification...")
-            # Cloudflare often solves itself if we just wait, but sometimes requires a click.
-            # Using wait_for_function to ensure the title changes.
-            page.wait_for_function("document.title !== 'Just a moment...'", timeout=60000)
+            page.wait_for_function("document.title !== 'Just a moment...'", timeout=45000)
             page.wait_for_timeout(2000)
             log.info("Cloudflare challenge bypassed.")
     except Exception as e:
@@ -106,12 +108,12 @@ def ensure_logged_in(page) -> None:
             continue
 
         try:
-            page.wait_for_url(lambda url: "login" not in url.lower(), timeout=60000)
+            page.wait_for_url(lambda url: "login" not in url.lower(), timeout=45000)
         except Exception:
             if attempt == 1:
                 save_debug(page, "guest_login_did_not_leave_login_page")
                 raise RuntimeError("Guest login click did not navigate away from /login")
-            log.warning("Guest login still stuck after 60s, retrying from scratch.")
+            log.warning("Guest login still stuck after 45s, retrying from scratch.")
             continue
 
         page.wait_for_load_state("domcontentloaded")
@@ -121,10 +123,8 @@ def ensure_logged_in(page) -> None:
 def select_venue(page, venue_text: str) -> None:
     if is_login_page(page):
         raise RuntimeError("select_venue called while on the login page")
-
     modal = page.locator("#location_modal")
     venue_link = page.get_by_role("link", name=venue_text).first
-
     if modal.count() and modal.is_visible():
         page.wait_for_timeout(1000)
 
@@ -140,7 +140,6 @@ def select_venue(page, venue_text: str) -> None:
                 if attempt == 3:
                     raise
         page.wait_for_timeout(600)
-
     modal.wait_for(state="hidden", timeout=10000)
 
 def check_one(page, watch: dict) -> bool:
@@ -152,10 +151,7 @@ def check_one(page, watch: dict) -> bool:
     try:
         select_venue(page, watch["venue_link_text"])
     except Exception:
-        log.warning(
-            f"Venue selection stuck for {watch['venue_link_text']!r}, "
-            "reloading and retrying once."
-        )
+        log.warning(f"Venue selection stuck for {watch['venue_link_text']!r}, reloading and retrying.")
         try:
             page.goto(HOME_URL, wait_until="domcontentloaded")
             bypass_cloudflare(page)
@@ -168,16 +164,13 @@ def check_one(page, watch: dict) -> bool:
 
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(1000)
-
     date_picker = page.locator("#datePicker")
+    
     try:
         date_picker.wait_for(state="visible", timeout=20000)
         date_picker.click(timeout=15000)
     except Exception:
-        log.warning(
-            f"#datePicker not ready for {watch['venue_link_text']!r}, "
-            "waiting and retrying once."
-        )
+        log.warning(f"#datePicker not ready for {watch['venue_link_text']!r}, waiting and retrying once.")
         try:
             page.wait_for_timeout(5000)
             date_picker.wait_for(state="visible", timeout=15000)
@@ -198,7 +191,6 @@ def check_one(page, watch: dict) -> bool:
 
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2000)
-
     content = page.content()
 
     if watch["movie"].lower() not in content.lower():
@@ -213,36 +205,56 @@ def check_one(page, watch: dict) -> bool:
 def main():
     watches = load_watches()
     any_errors = False
+    
+    # Check for cached browser configuration to maintain fingerprint consistency
+    current_ua = random.choice(USER_AGENTS)
+    if os.path.exists(BROWSER_CFG_PATH):
+        try:
+            with open(BROWSER_CFG_PATH, "r") as f:
+                current_ua = json.load(f).get("user_agent", current_ua)
+            log.info("Loaded cached browser configuration.")
+        except Exception:
+            pass
 
     with sync_playwright() as p:
-        # Crucial: Headless is False so Cloudflare doesn't instantly block us.
-        # Xvfb handles the display in the background on GitHub Actions.
+        # Crucial: Headless is False. Cloudflare instantly blocks headless browsers.
+        # Xvfb handles the display rendering in the background on GitHub Actions.
         browser = p.chromium.launch(
             headless=False, 
             args=["--disable-blink-features=AutomationControlled"]
         )
 
+        context_args = {
+            "viewport": VIEWPORT,
+            "user_agent": current_ua
+        }
+        
         if os.path.exists(STORAGE_STATE_PATH):
             log.info("Reusing saved session from storage_state.json.")
-            context = browser.new_context(
-                viewport=VIEWPORT, user_agent=USER_AGENT, storage_state=STORAGE_STATE_PATH
-            )
-        else:
-            context = browser.new_context(viewport=VIEWPORT, user_agent=USER_AGENT)
+            context_args["storage_state"] = STORAGE_STATE_PATH
 
-        page = context.new_page()
+        context = browser.new_context(**context_args)
         
-        # Apply Playwright Stealth to the page
-        stealth_sync(page)
+        # Apply Playwright Stealth using the context manager API
+        Stealth().apply_stealth_sync(context)
+        page = context.new_page()
 
         try:
             page.goto(HOME_URL, wait_until="domcontentloaded")
             bypass_cloudflare(page)
             page.wait_for_timeout(1000)
             ensure_logged_in(page)
+            
+            # If we successfully bypassed Cloudflare & logged in, save the working browser setup
+            with open(BROWSER_CFG_PATH, "w") as f:
+                json.dump({"user_agent": current_ua}, f)
         except Exception:
             save_debug(page, "initial_login_failed")
             browser.close()
+            
+            # Clear bad cache if it triggered a block
+            if os.path.exists(BROWSER_CFG_PATH):
+                os.remove(BROWSER_CFG_PATH)
             raise
 
         try:
@@ -279,3 +291,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
