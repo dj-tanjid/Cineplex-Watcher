@@ -100,7 +100,7 @@ def ensure_logged_in(page) -> None:
         return
 
     log.warning("Landed on the login page -- (re)doing guest login.")
-    page.goto(LOGIN_URL, wait_until="networkidle")
+    page.goto(LOGIN_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(1000)
 
     try:
@@ -118,7 +118,7 @@ def ensure_logged_in(page) -> None:
         save_debug(page, "guest_login_did_not_leave_login_page")
         raise RuntimeError("Guest login click did not navigate away from /login")
 
-    page.wait_for_load_state("networkidle")
+    page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(1500)
 
 
@@ -180,7 +180,7 @@ def select_venue(page, venue_text: str) -> None:
 
 
 def check_one(page, watch: dict) -> bool:
-    page.goto(HOME_URL, wait_until="networkidle")
+    page.goto(HOME_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(1500)
     ensure_logged_in(page)
 
@@ -197,7 +197,7 @@ def check_one(page, watch: dict) -> bool:
             "reloading and retrying once."
         )
         try:
-            page.goto(HOME_URL, wait_until="networkidle")
+            page.goto(HOME_URL, wait_until="domcontentloaded")
             page.wait_for_timeout(2000)
             ensure_logged_in(page)
             select_venue(page, watch["venue_link_text"])
@@ -205,7 +205,7 @@ def check_one(page, watch: dict) -> bool:
             save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
             raise
 
-    page.wait_for_load_state("networkidle")
+    page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(1000)
 
     date_picker = page.locator("#datePicker")
@@ -238,7 +238,7 @@ def check_one(page, watch: dict) -> bool:
         save_debug(page, f"date_not_found_{watch['date']}")
         raise
 
-    page.wait_for_load_state("networkidle")
+    page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2000)
 
     content = page.content()
@@ -262,9 +262,14 @@ def main():
         context = browser.new_context(viewport=VIEWPORT, user_agent=USER_AGENT)
         page = context.new_page()
 
-        page.goto(LOGIN_URL, wait_until="networkidle")
-        page.wait_for_timeout(1000)
-        ensure_logged_in(page)
+        try:
+            page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            page.wait_for_timeout(1000)
+            ensure_logged_in(page)
+        except Exception:
+            save_debug(page, "initial_login_failed")
+            browser.close()
+            raise
 
         for watch in watches:
             try:
