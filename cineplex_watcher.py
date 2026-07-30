@@ -124,6 +124,13 @@ def select_venue(page, venue_text: str) -> None:
         raise RuntimeError("select_venue called while on the login page")
     modal = page.locator("#location_modal")
     venue_link = page.get_by_role("link", name=venue_text).first
+    
+    # Wait dynamically for the venue link to render (high traffic slow down)
+    try:
+        venue_link.wait_for(state="visible", timeout=20000)
+    except Exception:
+        log.warning(f"Venue link '{venue_text}' took too long to appear.")
+
     if modal.count() and modal.is_visible():
         page.wait_for_timeout(1000)
 
@@ -162,16 +169,19 @@ def check_one(page, watch: dict) -> bool:
             raise
 
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(2000) # Give buttons time to render
     
-    # ---- SIMPLE DATE BUTTON SELECTION LOGIC ----
+    # ---- SMART DATE BUTTON WAITING ----
     day = watch['_day']
     month_short = watch['_month_name'][:3]
-    
-    # Matches text like "1 Aug", "01 Aug", "Sat1 Aug", "Sat01 Aug" based on the DOM structure
     pattern = re.compile(rf"0?{day}\s*{month_short}", re.IGNORECASE)
     date_btn = page.get_by_text(pattern)
     
+    # Wait dynamically for the dates API to populate the row
+    try:
+        date_btn.first.wait_for(state="visible", timeout=15000)
+    except Exception:
+        pass # If it times out, it will cleanly fail the if-statement below
+
     if date_btn.count() > 0 and date_btn.first.is_visible():
         try:
             date_btn.first.click(timeout=5000)
@@ -183,8 +193,22 @@ def check_one(page, watch: dict) -> bool:
         log.info(f"[{watch['movie']} / {watch['date']}] Date button not present on page. Not bookable yet.")
         return False
 
+    # --- WAIT FOR HIGH TRAFFIC MOVIE LIST LOADING ---
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(2000)
+    
+    # 1. Wait for background API requests to finish fetching the movies
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        log.warning("Network didn't go idle after 15s, proceeding to DOM checks...")
+
+    # 2. Explicitly wait for at least one movie thumbnail to appear (confirms the list loaded)
+    try:
+        page.locator(".movie-thumbnail").first.wait_for(state="visible", timeout=20000)
+    except Exception:
+        log.info(f"No movie thumbnails appeared after 20s. The date might be completely empty or the site is severely lagging.")
+
+    page.wait_for_timeout(2000) # Final safety settle
     content = page.content()
 
     if watch["movie"].lower() not in content.lower():
@@ -278,3 +302,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
