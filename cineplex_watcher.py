@@ -122,14 +122,31 @@ def ensure_logged_in(page) -> None:
 def select_venue(page, venue_text: str) -> None:
     if is_login_page(page):
         raise RuntimeError("select_venue called while on the login page")
+        
     modal = page.locator("#location_modal")
+    
+    # 1. STATE RESET: Open the modal if it's closed (fixes the 2nd loop bug)
+    if not modal.is_visible():
+        try:
+            # Try clicking the header location button to reveal the modal
+            trigger = page.locator("[data-target='#location_modal'], [data-bs-target='#location_modal']").first
+            if trigger.count() > 0:
+                trigger.click(timeout=5000)
+            else:
+                # Fallback if UI changed: forcefully trigger the Bootstrap modal via JS
+                page.evaluate("if(typeof $ !== 'undefined') $('#location_modal').modal('show')")
+            modal.wait_for(state="visible", timeout=10000)
+        except Exception:
+            log.warning("Could not force open the location modal. Venue link might remain hidden.")
+
     venue_link = page.get_by_role("link", name=venue_text).first
     
-    # Wait dynamically for the venue link to render (high traffic slow down)
+    # 2. HIGH TRAFFIC TOLERANCE: Give the server 15 seconds to render the venues
     try:
-        venue_link.wait_for(state="visible", timeout=20000)
+        venue_link.wait_for(state="visible", timeout=15000)
     except Exception:
-        log.warning(f"Venue link '{venue_text}' took too long to appear.")
+        # Raise exception so check_one knows it failed and can retry/skip fast
+        raise TimeoutError(f"Venue link '{venue_text}' took too long to appear. (Site lag?)")
 
     if modal.count() and modal.is_visible():
         page.wait_for_timeout(1000)
@@ -138,15 +155,19 @@ def select_venue(page, venue_text: str) -> None:
         if modal.count() == 0 or not modal.is_visible():
             return
         try:
-            venue_link.click(timeout=5000)
+            venue_link.click(timeout=8000)
         except Exception:
             try:
-                venue_link.click(timeout=5000, force=True)
+                venue_link.click(timeout=8000, force=True)
             except Exception:
                 if attempt == 3:
                     raise
-        page.wait_for_timeout(600)
-    modal.wait_for(state="hidden", timeout=10000)
+        page.wait_for_timeout(1000)
+    
+    try:
+        modal.wait_for(state="hidden", timeout=5000)
+    except Exception:
+        pass # Ignore if the modal hide animation is slow
 
 def check_one(page, watch: dict) -> bool:
     page.goto(HOME_URL, wait_until="domcontentloaded")
@@ -156,8 +177,8 @@ def check_one(page, watch: dict) -> bool:
 
     try:
         select_venue(page, watch["venue_link_text"])
-    except Exception:
-        log.warning(f"Venue selection stuck for {watch['venue_link_text']!r}, reloading and retrying.")
+    except Exception as e:
+        log.warning(f"Venue selection failed for {watch['venue_link_text']!r}: {e} Reloading and retrying.")
         try:
             page.goto(HOME_URL, wait_until="domcontentloaded")
             bypass_cloudflare(page)
@@ -176,7 +197,7 @@ def check_one(page, watch: dict) -> bool:
     pattern = re.compile(rf"0?{day}\s*{month_short}", re.IGNORECASE)
     date_btn = page.get_by_text(pattern)
     
-    # Wait dynamically for the dates API to populate the row
+    # HIGH TRAFFIC TOLERANCE: Wait up to 15s for the dates API to populate the row
     try:
         date_btn.first.wait_for(state="visible", timeout=15000)
     except Exception:
@@ -184,7 +205,7 @@ def check_one(page, watch: dict) -> bool:
 
     if date_btn.count() > 0 and date_btn.first.is_visible():
         try:
-            date_btn.first.click(timeout=5000)
+            date_btn.first.click(timeout=8000)
             log.info(f"Clicked direct date button for {watch['date']}")
         except Exception as e:
             log.warning(f"Found date button for {watch['date']} but couldn't click: {e}")
@@ -196,17 +217,17 @@ def check_one(page, watch: dict) -> bool:
     # --- WAIT FOR HIGH TRAFFIC MOVIE LIST LOADING ---
     page.wait_for_load_state("domcontentloaded")
     
-    # 1. Wait for background API requests to finish fetching the movies
+    # 1. Wait up to 15s for background API requests to finish fetching the movies
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
-        log.warning("Network didn't go idle after 15s, proceeding to DOM checks...")
+        pass # Silently proceed to DOM checks
 
-    # 2. Explicitly wait for at least one movie thumbnail to appear (confirms the list loaded)
+    # 2. Explicitly wait for at least one movie thumbnail to appear (15s tolerance)
     try:
-        page.locator(".movie-thumbnail").first.wait_for(state="visible", timeout=20000)
+        page.locator(".movie-thumbnail").first.wait_for(state="visible", timeout=15000)
     except Exception:
-        log.info(f"No movie thumbnails appeared after 20s. The date might be completely empty or the site is severely lagging.")
+        log.info(f"No movie thumbnails appeared after 15s. The date might be completely empty or the site is lagging.")
 
     page.wait_for_timeout(2000) # Final safety settle
     content = page.content()
@@ -283,9 +304,11 @@ def main():
 
             if available:
                 msg = (
-                    f"🎬 '{watch['movie']}' looks bookable at a venue matching "
-                    f"'{watch['venue_link_text']}' on {watch['date']}!\n"
-                    f"{HOME_URL}"
+                    f"🎬 Movie : {watch['movie']}\n"
+                    f"📅 Date : {watch['date']}\n"
+                    f"🏢 Branch : {watch['venue_link_text']}\n"
+                    f"✅ Status : BOOKABLE NOW!\n"
+                    f"🔗 {HOME_URL}"
                 )
                 log.info(msg)
                 send_telegram_message(msg)
@@ -302,4 +325,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
