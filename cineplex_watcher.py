@@ -83,6 +83,13 @@ def bypass_cloudflare(page) -> None:
     except Exception as e:
         log.warning(f"Cloudflare handling timeout or error: {e}")
 
+def wait_for_preloader(page):
+    """Ensure transparent loading spinners aren't blocking clicks."""
+    try:
+        page.locator(".preloader, #preloader, .loader").wait_for(state="hidden", timeout=5000)
+    except Exception:
+        pass
+
 def is_login_page(page) -> bool:
     if "login" in page.url.lower():
         return True
@@ -97,6 +104,7 @@ def ensure_logged_in(page) -> None:
         page.goto(LOGIN_URL, wait_until="domcontentloaded")
         bypass_cloudflare(page)
         page.wait_for_timeout(1500)
+        wait_for_preloader(page)
 
         try:
             page.get_by_role("button", name="Guest Login").click(timeout=30000)
@@ -119,77 +127,93 @@ def ensure_logged_in(page) -> None:
         page.wait_for_timeout(1500)
         return
 
-def select_venue(page, venue_text: str) -> None:
+def select_venue(page, venue_text: str, previous_venue: str = None) -> None:
     if is_login_page(page):
         raise RuntimeError("select_venue called while on the login page")
         
+    wait_for_preloader(page)
     modal = page.locator("#location_modal")
+    menu_opened = False
     
-    # 1. STATE RESET: Open the modal if it's closed (fixes the 2nd loop bug)
-    if not modal.is_visible():
+    # Check if the modal is already magically open
+    if modal.count() > 0 and modal.is_visible():
+        menu_opened = True
+        
+    # Attempt 1: Click the header text of the PREVIOUS venue to open the menu
+    if not menu_opened and previous_venue:
         try:
-            # Try clicking the header location button to reveal the modal
-            trigger = page.locator("[data-target='#location_modal'], [data-bs-target='#location_modal']").first
-            if trigger.count() > 0:
-                trigger.click(timeout=5000)
-            else:
-                # Fallback if UI changed: forcefully trigger the Bootstrap modal via JS
-                page.evaluate("if(typeof $ !== 'undefined') $('#location_modal').modal('show')")
-            modal.wait_for(state="visible", timeout=10000)
+            prev_el = page.get_by_text(previous_venue).first
+            if prev_el.is_visible():
+                prev_el.click(timeout=2000)
+                page.wait_for_timeout(1000)
+                menu_opened = True
         except Exception:
-            log.warning("Could not force open the location modal. Venue link might remain hidden.")
+            pass
 
-    venue_link = page.get_by_role("link", name=venue_text).first
-    
-    # 2. HIGH TRAFFIC TOLERANCE: Give the server 15 seconds to render the venues
-    try:
-        venue_link.wait_for(state="visible", timeout=15000)
-    except Exception:
-        # Raise exception so check_one knows it failed and can retry/skip fast
-        raise TimeoutError(f"Venue link '{venue_text}' took too long to appear. (Site lag?)")
-
-    if modal.count() and modal.is_visible():
-        page.wait_for_timeout(1000)
-
-    for attempt in range(4):
-        if modal.count() == 0 or not modal.is_visible():
-            return
-        try:
-            venue_link.click(timeout=8000)
-        except Exception:
+    # Attempt 2: Try standard layout buttons (pins, toggles)
+    if not menu_opened:
+        for sel in ["[data-target*='location']", "[data-bs-target*='location']", ".fa-map-marker-alt", ".location-btn"]:
             try:
-                venue_link.click(timeout=8000, force=True)
+                el = page.locator(sel).first
+                if el.is_visible():
+                    el.click(timeout=2000)
+                    page.wait_for_timeout(1000)
+                    menu_opened = True
+                    break
             except Exception:
-                if attempt == 3:
-                    raise
-        page.wait_for_timeout(1000)
+                pass
+                
+    # Attempt 3: JavaScript injection fallback
+    if not menu_opened:
+        try:
+            page.evaluate("if(typeof $ !== 'undefined') $('#location_modal').modal('show')")
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+
+    # TARGET ISOLATION: Use .last so we click the link INSIDE the menu, not the display header!
+    venue_target = page.get_by_text(venue_text, exact=False).last
     
     try:
-        modal.wait_for(state="hidden", timeout=5000)
+        venue_target.wait_for(state="visible", timeout=15000)
     except Exception:
-        pass # Ignore if the modal hide animation is slow
+        raise TimeoutError(f"Venue link '{venue_text}' took too long to appear. (Site lag or menu didn't open?)")
 
-def check_one(page, watch: dict) -> bool:
+    for attempt in range(2):
+        try:
+            venue_target.click(timeout=8000)
+            break
+        except Exception:
+            if attempt == 1:
+                venue_target.click(timeout=8000, force=True)
+                
+    page.wait_for_timeout(1500)
+
+def check_one(page, watch: dict, previous_venue: str = None) -> bool:
     page.goto(HOME_URL, wait_until="domcontentloaded")
     bypass_cloudflare(page)
     page.wait_for_timeout(1500)
     ensure_logged_in(page)
 
     try:
-        select_venue(page, watch["venue_link_text"])
+        select_venue(page, watch["venue_link_text"], previous_venue)
     except Exception as e:
-        log.warning(f"Venue selection failed for {watch['venue_link_text']!r}: {e} Reloading and retrying.")
+        log.warning(f"Venue selection failed for {watch['venue_link_text']!r}: {e}. NUKING local storage and retrying.")
         try:
+            # NUCLEAR FALLBACK: Erase memory of previous venues so the modal naturally pops up on reload
+            page.evaluate("localStorage.clear(); sessionStorage.clear();")
             page.goto(HOME_URL, wait_until="domcontentloaded")
             bypass_cloudflare(page)
             page.wait_for_timeout(2000)
             ensure_logged_in(page)
-            select_venue(page, watch["venue_link_text"])
+            # Pass None for previous_venue because the state is fully wiped
+            select_venue(page, watch["venue_link_text"], None) 
         except Exception:
             save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
             raise
 
     page.wait_for_load_state("domcontentloaded")
+    wait_for_preloader(page)
     
     # ---- SMART DATE BUTTON WAITING ----
     day = watch['_day']
@@ -197,11 +221,10 @@ def check_one(page, watch: dict) -> bool:
     pattern = re.compile(rf"0?{day}\s*{month_short}", re.IGNORECASE)
     date_btn = page.get_by_text(pattern)
     
-    # HIGH TRAFFIC TOLERANCE: Wait up to 15s for the dates API to populate the row
     try:
         date_btn.first.wait_for(state="visible", timeout=15000)
     except Exception:
-        pass # If it times out, it will cleanly fail the if-statement below
+        pass 
 
     if date_btn.count() > 0 and date_btn.first.is_visible():
         try:
@@ -216,20 +239,19 @@ def check_one(page, watch: dict) -> bool:
 
     # --- WAIT FOR HIGH TRAFFIC MOVIE LIST LOADING ---
     page.wait_for_load_state("domcontentloaded")
+    wait_for_preloader(page)
     
-    # 1. Wait up to 15s for background API requests to finish fetching the movies
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
-        pass # Silently proceed to DOM checks
+        pass
 
-    # 2. Explicitly wait for at least one movie thumbnail to appear (15s tolerance)
     try:
         page.locator(".movie-thumbnail").first.wait_for(state="visible", timeout=15000)
     except Exception:
         log.info(f"No movie thumbnails appeared after 15s. The date might be completely empty or the site is lagging.")
 
-    page.wait_for_timeout(2000) # Final safety settle
+    page.wait_for_timeout(2000)
     content = page.content()
 
     if watch["movie"].lower() not in content.lower():
@@ -294,12 +316,17 @@ def main():
         except Exception:
             log.warning("Could not save session state to storage_state.json.")
 
+        # Track previous venue across loop iterations to cleanly open the menu
+        previous_venue = None
+
         for watch in watches:
             try:
-                available = check_one(page, watch)
+                available = check_one(page, watch, previous_venue)
+                previous_venue = watch["venue_link_text"]
             except Exception as e:
                 log.error(f"Check failed for {watch}: {e}")
                 any_errors = True
+                previous_venue = None  # Reset tracking on failure 
                 continue
 
             if available:
