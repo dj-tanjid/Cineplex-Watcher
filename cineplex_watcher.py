@@ -92,7 +92,6 @@ def main():
         return
 
     with sync_playwright() as p:
-        # We drop the --disable-blink-features=AutomationControlled flag here so Playwright remains stable
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
         context_args = {
@@ -125,7 +124,6 @@ def main():
         context.add_cookies(pw_cookies)
         page = context.new_page()
         
-        # Keep diagnostic listeners
         page.on("console", lambda msg: print(f"-> [Browser {msg.type.upper()}] {msg.text}") if msg.type in ["error", "warning"] else None)
         page.on("pageerror", lambda exc: print(f"-> [Frontend Exception] {exc}"))
         
@@ -229,6 +227,7 @@ def main():
                                 )
                                 send_telegram_alert(msg)
                                 alerted_state[alert_key] = True
+                                time.sleep(2) # 2-second delay between Telegram alerts
 
             with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(alerted_state, f, ensure_ascii=False, indent=2)
