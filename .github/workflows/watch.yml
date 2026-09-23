@@ -38,11 +38,17 @@ jobs:
           restore-keys: |
             watcher-state-
 
-      - name: Execute Watcher Script
+            - name: Execute Watcher Script
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        # The xvfb-run wrapper handles the headed browser requirement for Cloudflare bypass
-        run: >
-          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" 
-          python Cineplex_watcher.py
+        run: |
+          TARGET_FILE=$(find . -maxdepth 2 -iname "cineplex_watcher.py" | head -n 1)
+          if [ -z "$TARGET_FILE" ]; then
+            echo "Error: cineplex_watcher.py not found in the repository."
+            ls -la
+            exit 1
+          fi
+          echo "Found script at: $TARGET_FILE"
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" python "$TARGET_FILE"
+          python cineplex_watcher.py
