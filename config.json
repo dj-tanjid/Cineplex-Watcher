@@ -1,43 +1,34 @@
 {
-  "_comment": "Edit this file to change what you're watching. Add/remove entries under 'watches' freely -- no code changes needed. 'venue_link_text' must exactly match the venue name as shown on the site (see the reference list below).",
-
-  "_venue_reference": {
-    "Bashundhara City, Panthapath": "Bashundhara Shopping Mall, Panthapath",
-    "Dhanmondi 2": "Shimanto Shambhar, Dhanmondi",
-    "Mohakhali": "Star Cineplex, SKS Tower, Mohakhali",
-    "Mirpur": "Sony Square, Mirpur",
-    "Bijoy Sarani": "Bangladesh Military Museum, Bijoy Shoroni",
-    "Chattogram - Bali Arcade": "Bali Arcade, Chattogram",
-    "Uttara": "Centrepoint, Uttara",
-    "Narayanganj": "Shimanto Tower, Narayanganj",
-    "Chattogram - Finlay Square": "Finlay Square, Chattogram"
-  },
-
   "watches": [
     {
-      "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Bashundhara Shopping Mall, Panthapath",
-      "date": "2026-09-24"
+      "movie": "The Odyssey",
+      "date": "24 Sep",
+      "venue_link_text": "SKS"
     },
     {
       "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Shimanto Shambhar, Dhanmondi",
-      "date": "2026-09-24"
+      "date": "24 Sep",
+      "venue_link_text": "BSC"
+    }
+    {
+      "movie": "The Odyssey",
+      "date": "24 Sep",
+      "venue_link_text": "CPU"
     },
     {
       "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Star Cineplex, SKS Tower, Mohakhali",
-      "date": "2026-09-24"
-    },
+      "date": "24 Sep",
+      "venue_link_text": "SS"
+    }
     {
       "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Sony Square, Mirpur",
-      "date": "2026-09-24"
+      "date": "24 Sep",
+      "venue_link_text": "SNY"
     },
     {
-      "movie": "Spider-Man: Brand New Day",
-      "venue_link_text": "Centrepoint, Uttara",
-      "date": "2026-09-24"
+      "movie": "The Odyssey",
+      "date": "24 Sep",
+      "venue_link_text": "CPU"
     }
   ]
 }
