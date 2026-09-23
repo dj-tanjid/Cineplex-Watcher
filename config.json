@@ -1,7 +1,7 @@
 {
   "watches": [
     {
-      "movie": "The Odyssey",
+      "movie": "Spider-Man: Brand New Day",
       "date": "24 Sep",
       "venue_link_text": "SKS"
     },
@@ -16,19 +16,64 @@
       "venue_link_text": "CPU"
     },
     {
-      "movie": "Spider-Man: Brand New Day",
-      "date": "24 Sep",
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
+      "venue_link_text": "BSC"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
+      "venue_link_text": "BMM"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
+      "venue_link_text": "CPU"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
       "venue_link_text": "SS"
     },
     {
-      "movie": "Spider-Man: Brand New Day",
-      "date": "24 Sep",
-      "venue_link_text": "SNY"
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
+      "venue_link_text": "SKS"
     },
     {
-      "movie": "The Odyssey",
-      "date": "24 Sep",
+      "movie": "Avengers Endgame: Encore",
+      "date": "25 Sep",
+      "venue_link_text": "SNI"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
+      "venue_link_text": "BSC"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
+      "venue_link_text": "BMM"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
       "venue_link_text": "CPU"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
+      "venue_link_text": "SS"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
+      "venue_link_text": "SKS"
+    },
+    {
+      "movie": "Avengers Endgame: Encore",
+      "date": "26 Sep",
+      "venue_link_text": "SNI"
     }
   ]
 }
