@@ -116,31 +116,42 @@ def main():
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
-            page.wait_for_timeout(4000) 
+            
+            # Wait for React to hydrate the date buttons
+            try:
+                page.wait_for_selector('button:has(.type-block-title)', state="visible", timeout=15000)
+            except PlaywrightTimeout:
+                print("Calendar date buttons failed to render.")
+                return
             
             for target_date in target_dates:
                 print(f"\nChecking schedule for: {target_date}")
                 
-                # target_date format is expected to be "24 Sep"
-                # Split it into "24" and "Sep" to match the span tags
                 try:
                     day, month = target_date.split(" ")
                 except ValueError:
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                try:
-                    # Locate the button that contains BOTH the day span and the month span
-                    date_btn = page.locator(f'button:has(span:has-text("{day}")):has(span:has-text("{month}"))').first
-                    
-                    if date_btn.is_visible():
-                        date_btn.click()
-                        page.wait_for_timeout(3000)
-                    else:
-                        print(f"-> Date '{target_date}' not found on the calendar yet.")
-                        continue
-                except PlaywrightTimeout:
-                    print(f"-> Date '{target_date}' button not available.")
+                # Native Python loop to locate the correct button explicitly
+                date_buttons = page.locator('button:has(.type-block-title)').all()
+                clicked = False
+                
+                for btn in date_buttons:
+                    btn_text = btn.inner_text().replace('\n', ' ')
+                    if day in btn_text and month in btn_text:
+                        # Only click if it's not already the active date tab
+                        if btn.get_attribute('aria-pressed') != 'true':
+                            print(f"-> Switching calendar to {target_date}...")
+                            btn.click()
+                            page.wait_for_timeout(3000)
+                        else:
+                            print(f"-> {target_date} is already the active tab.")
+                        clicked = True
+                        break
+                        
+                if not clicked:
+                    print(f"-> Date '{target_date}' not found on the calendar yet.")
                     continue
 
                 try:
