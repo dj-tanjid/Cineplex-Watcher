@@ -10,6 +10,13 @@ on:
 jobs:
   scrape-and-notify:
     runs-on: ubuntu-latest
+    
+    # Spin up FlareSolverr to handle the Cloudflare Turnstile challenge silently
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
 
     steps:
       - name: Checkout Repository
@@ -42,6 +49,6 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        # The xvfb-run wrapper handles the headed browser requirement for Cloudflare bypass
         run: >
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" 
+          python cineplex_watcher.py
