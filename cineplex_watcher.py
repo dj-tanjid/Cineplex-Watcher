@@ -37,7 +37,6 @@ def parse_available_movies(html_content):
         if not header:
             continue
             
-        # Extract the branch acronym (e.g., SKS, BSC) for config matching
         b_code = header.find('span', class_='text-brand-primary')
         branch_acronym = b_code.text.strip() if b_code else "Unknown"
         branch_data[branch_acronym] = []
@@ -65,7 +64,6 @@ def main():
             alerted_state = json.load(f)
 
     with sync_playwright() as p:
-        # --> CLOUDFLARE BYPASS: Headed execution is mandatory to clear Turnstile
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         context_args = {"viewport": {"width": 1280, "height": 720}}
         
@@ -74,25 +72,27 @@ def main():
             
         context = browser.new_context(**context_args)
         page = context.new_page()
-        
-        # --> CLOUDFLARE BYPASS: Stealth plugin masks the automated driver footprint
         stealth_sync(page)
         
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_load_state('networkidle')
+            
+            # Wait up to 60 seconds for Cloudflare to clear and the main content to render
+            page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=60000)
             
             for target_date in target_dates:
                 try:
                     date_btn = page.locator(f'button:has-text("{target_date}")').first
                     if date_btn.is_visible():
                         date_btn.click()
-                        page.wait_for_load_state('networkidle')
+                        # Short fixed wait for the Single Page Application (React/Vue) to re-render the DOM
+                        page.wait_for_timeout(3000) 
                 except PlaywrightTimeout:
                     print(f"Date '{target_date}' not available yet.")
                     continue
 
-                page.wait_for_selector('li.bg-brand-surface-2', timeout=30000)
+                # Ensure branch containers are visible again after clicking the date
+                page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
                 available_data = parse_available_movies(page.content())
                 
                 for watch in watches:
@@ -103,13 +103,11 @@ def main():
                     w_branch = watch["venue_link_text"]
                     
                     if w_branch in available_data:
-                        # Substring match allows finding "Deadpool" inside "Deadpool & Wolverine 3D"
                         matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
                         
                         if matched_movie:
                             alert_key = f"{matched_movie}_{w_branch}_{target_date}"
                             
-                            # Ensure we don't spam notifications for already alerted movies
                             if alert_key not in alerted_state:
                                 msg = (
                                     f"🎬 Movie : {matched_movie}\n"
@@ -121,7 +119,6 @@ def main():
                                 send_telegram_alert(msg)
                                 alerted_state[alert_key] = True
 
-            # Cache the successful session footprint for future Cloudflare checks
             context.storage_state(path=STATE_FILE)
             with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(alerted_state, f, ensure_ascii=False, indent=2)
