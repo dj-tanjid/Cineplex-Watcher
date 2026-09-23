@@ -1,60 +1,48 @@
-name: Cineplex Watcher
+name: Cineplex Schedule Watcher
 
 on:
   schedule:
-    - cron: "5,15,25,35,45,55 * * * *"   # Off-peak interval
+    - cron: '*/15 * * * *' 
   repository_dispatch:
-    types: [run-watcher]
-  workflow_dispatch:
+    types: [check-cineplex] 
+  workflow_dispatch: 
 
 jobs:
-  check:
+  scrape-and-notify:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v7
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
+          python-version: '3.11'
+          cache: 'pip'
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-browsers-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+      - name: Install System and Python Dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+          sudo apt-get install -y xvfb
 
-      - name: Cache login & browser session
-        uses: actions/cache@v6
+      - name: Restore Session & State Cache
+        uses: actions/cache@v4
         with:
-          # Caches both cookies and the successful browser fingerprint
           path: |
             storage_state.json
-            browser_cfg.json
-          key: cineplex-session-${{ github.run_id }}
+            alerted_history.json
+          key: watcher-state-${{ github.run_id }}
           restore-keys: |
-            cineplex-session-
+            watcher-state-
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-          pip install -r requirements.txt
-          playwright install --with-deps chromium
-
-      - name: Run availability check
+      - name: Execute Watcher Script
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        # xvfb-run creates a virtual display so headless=False can run on a server
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
-
-      - name: Upload debug artifacts
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: debug-dump
-          path: debug/
-          if-no-files-found: ignore
-          retention-days: 7
+        # The xvfb-run wrapper handles the headed browser requirement for Cloudflare bypass
+        run: >
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" 
+          python Cineplex_watcher.py
