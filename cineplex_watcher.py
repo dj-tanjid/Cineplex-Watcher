@@ -12,6 +12,7 @@ URL = "https://starcineplex.com/showtimes"
 STATE_FILE = "storage_state.json"
 PREV_DATA_FILE = "alerted_history.json"
 CONFIG_FILE = "config.json"
+FLARESOLVERR_URL = "http://localhost:8191/v1"
 
 def send_telegram_alert(msg):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -31,22 +32,37 @@ def send_telegram_alert(msg):
 def parse_available_movies(html_content):
     soup = BeautifulSoup(html_content, 'html.parser')
     branch_data = {}
-    
     for block in soup.find_all('li', class_='bg-brand-surface-2'):
         header = block.find('header')
         if not header:
             continue
-            
         b_code = header.find('span', class_='text-brand-primary')
         branch_acronym = b_code.text.strip() if b_code else "Unknown"
         branch_data[branch_acronym] = []
-        
         for movie in block.find_all('li', class_='grid'):
             title_tag = movie.find('h3', class_='type-card-title')
             if title_tag and title_tag.find('a'):
                 branch_data[branch_acronym].append(title_tag.find('a').text.strip())
-                
     return branch_data
+
+def get_cloudflare_clearance():
+    print("Requesting Cloudflare clearance via FlareSolverr Docker service...")
+    try:
+        res = requests.post(FLARESOLVERR_URL, json={
+            "cmd": "request.get",
+            "url": URL,
+            "maxTimeout": 60000
+        }, timeout=65)
+        
+        data = res.json()
+        if data.get("status") == "ok":
+            print("Clearance acquired successfully!")
+            return data["solution"]["cookies"], data["solution"]["userAgent"]
+        else:
+            print(f"FlareSolverr failed to solve: {data.get('message')}")
+    except Exception as e:
+        print(f"Failed to connect to FlareSolverr: {e}")
+    return None, None
 
 def main():
     if not os.path.exists(CONFIG_FILE):
@@ -63,65 +79,51 @@ def main():
         with open(PREV_DATA_FILE, 'r', encoding='utf-8') as f:
             alerted_state = json.load(f)
 
+    # 1. Ask the Docker service to solve the challenge
+    cf_cookies, user_agent = get_cloudflare_clearance()
+    if not cf_cookies:
+        print("Could not bypass Cloudflare. Exiting run.")
+        return
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
+        browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
+        # 2. Inject the EXACT User-Agent that FlareSolverr used to solve the Turnstile
         context_args = {
             "viewport": {"width": 1280, "height": 720},
-            "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            "user_agent": user_agent
         }
         
-        if os.path.exists(STATE_FILE):
-            context_args["storage_state"] = STATE_FILE
-            
         context = browser.new_context(**context_args)
+        
+        # 3. Inject the clearance cookies into Playwright
+        pw_cookies = []
+        for c in cf_cookies:
+            # We only pull the strict essentials to avoid Playwright rejecting mismatched flags
+            pw_cookies.append({
+                "name": c["name"],
+                "value": c["value"],
+                "domain": c["domain"],
+                "path": c.get("path", "/")
+            })
+        context.add_cookies(pw_cookies)
+        
         page = context.new_page()
         stealth_sync(page)
         
         try:
-            print("Navigating to URL...")
+            print("Navigating to URL using cleared cookies...")
+            # Cloudflare should completely ignore Playwright now since the IP/Cookie pair is verified
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
-            # --- Active Cloudflare Challenge Bypass ---
             if "Just a moment" in page.title():
-                print("Cloudflare challenge detected. Initiating targeted bypass...")
-                page.bring_to_front()
-                page.wait_for_timeout(4000) 
+                print("Cookie rejection: Still seeing Cloudflare challenge. Stopping.")
+                return
                 
-                try:
-                    # FIXED: Using correct Playwright CSS selector syntax for attributes
-                    cf_iframe = page.locator('iframe[src*="cloudflare"]').first
-                    if cf_iframe.is_visible(timeout=5000):
-                        print("Found Turnstile iframe. Calculating coordinates...")
-                        box = cf_iframe.bounding_box()
-                        if box:
-                            target_x = box["x"] + box["width"] / 2
-                            target_y = box["y"] + box["height"] / 2
-                            page.mouse.move(target_x, target_y, steps=10)
-                            page.wait_for_timeout(500)
-                            page.mouse.click(target_x, target_y)
-                    else:
-                        print("Turnstile iframe not visible. Relying on passive wait...")
-                except Exception as e:
-                    print(f"Could not interact with Turnstile widget: {e}")
-                
-                cleared = False
-                for _ in range(15): 
-                    if "Just a moment" not in page.title():
-                        print(f"Cloudflare cleared! New title: {page.title()}")
-                        cleared = True
-                        break
-                    page.wait_for_timeout(2000)
-                
-                if not cleared:
-                    raise Exception("Failed to bypass Cloudflare Turnstile. IP is likely hard-blocked by GitHub Actions.")
-
-            else:
-                print(f"Page loaded cleanly. Title: {page.title()}")
-
-            # --- Proceed with Scraping ---
+            print(f"Page loaded cleanly. Title: {page.title()}")
             page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
             
+            # --- Proceed with Scraping ---
             for target_date in target_dates:
                 try:
                     date_btn = page.locator(f'button:has-text("{target_date}")').first
@@ -159,7 +161,6 @@ def main():
                                 send_telegram_alert(msg)
                                 alerted_state[alert_key] = True
 
-            context.storage_state(path=STATE_FILE)
             with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(alerted_state, f, ensure_ascii=False, indent=2)
                     
