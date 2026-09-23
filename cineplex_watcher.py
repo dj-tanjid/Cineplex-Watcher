@@ -116,10 +116,11 @@ def main():
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
+            page.wait_for_timeout(4000) 
             
-            # Wait for React to hydrate the date buttons
+            # Use native state check for the main interface buttons rather than nested CSS selectors
             try:
-                page.wait_for_selector('button:has(.type-block-title)', state="visible", timeout=15000)
+                page.locator("button[aria-pressed]").first.wait_for(state="attached", timeout=15000)
             except PlaywrightTimeout:
                 print("Calendar date buttons failed to render.")
                 return
@@ -133,29 +134,24 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                # Native Python loop to locate the correct button explicitly
-                date_buttons = page.locator('button:has(.type-block-title)').all()
-                clicked = False
+                # Native text-filtering strategy ignores linebreaks and nested <span> tags completely
+                date_btn = page.locator('button').filter(has_text=day).filter(has_text=month).first
                 
-                for btn in date_buttons:
-                    btn_text = btn.inner_text().replace('\n', ' ')
-                    if day in btn_text and month in btn_text:
-                        # Only click if it's not already the active date tab
-                        if btn.get_attribute('aria-pressed') != 'true':
-                            print(f"-> Switching calendar to {target_date}...")
-                            btn.click()
-                            page.wait_for_timeout(3000)
-                        else:
-                            print(f"-> {target_date} is already the active tab.")
-                        clicked = True
-                        break
-                        
-                if not clicked:
+                if date_btn.count() > 0:
+                    if date_btn.get_attribute('aria-pressed') != 'true':
+                        print(f"-> Switching calendar to {target_date}...")
+                        # force=True overrides bounding-box errors caused by horizontal scrolling wrappers
+                        date_btn.click(force=True)
+                        page.wait_for_timeout(3000)
+                    else:
+                        print(f"-> {target_date} is already the active tab.")
+                else:
                     print(f"-> Date '{target_date}' not found on the calendar yet.")
                     continue
 
                 try:
-                    page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=10000)
+                    # Using state="attached" prevents Playwright from falsely reporting hidden elements 
+                    page.wait_for_selector('li.bg-brand-surface-2', state="attached", timeout=8000)
                     available_data = parse_available_movies(page.content())
                     
                     if not available_data:
