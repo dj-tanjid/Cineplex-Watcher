@@ -9,8 +9,6 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 URL = "https://starcineplex.com/showtimes"
-STATE_FILE = "storage_state.json"
-PREV_DATA_FILE = "alerted_history.json"
 CONFIG_FILE = "config.json"
 FLARESOLVERR_URL = "http://localhost:8191/v1"
 
@@ -37,7 +35,8 @@ def parse_available_movies(html_content):
         if not header:
             continue
         b_code = header.find('span', class_='text-brand-primary')
-        branch_acronym = b_code.text.strip() if b_code else "Unknown"
+        # Force uppercase for bulletproof matching
+        branch_acronym = b_code.text.strip().upper() if b_code else "UNKNOWN"
         branch_data[branch_acronym] = []
         for movie in block.find_all('li', class_='grid'):
             title_tag = movie.find('h3', class_='type-card-title')
@@ -81,18 +80,13 @@ def main():
         
     target_dates = list(set([w["date"] for w in watches if "date" in w]))
 
-    alerted_state = {}
-    if os.path.exists(PREV_DATA_FILE):
-        with open(PREV_DATA_FILE, 'r', encoding='utf-8') as f:
-            alerted_state = json.load(f)
-
     cf_cookies, user_agent = get_cloudflare_clearance()
     if not cf_cookies:
         print("Could not bypass Cloudflare after all retries. Exiting run.")
         return
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
+        browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
         
         context_args = {
             "viewport": {"width": 1280, "height": 720},
@@ -124,8 +118,7 @@ def main():
         context.add_cookies(pw_cookies)
         page = context.new_page()
         
-        page.on("console", lambda msg: print(f"-> [Browser {msg.type.upper()}] {msg.text}") if msg.type in ["error", "warning"] else None)
-        page.on("pageerror", lambda exc: print(f"-> [Frontend Exception] {exc}"))
+        page.on("console", lambda msg: print(f"-> [Browser {msg.type.upper()}] {msg.text}") if msg.type == "error" and "403" not in msg.text else None)
         
         try:
             print("Navigating to URL using cleared cookies...")
@@ -157,7 +150,6 @@ def main():
             
             if not calendar_rendered:
                 print("Calendar date buttons failed to render completely.")
-                print(page.evaluate("() => document.body.innerText.substring(0, 1000)"))
                 return
             
             for target_date in target_dates:
@@ -204,33 +196,36 @@ def main():
                     
                 available_data = parse_available_movies(page.content())
                 
+                print(f"\n--- Parsed Schedule for {target_date} ---")
+                for branch, movies in available_data.items():
+                    print(f"[{branch}]: {', '.join(movies)}")
+                print("---------------------------------------")
+                
                 for watch in watches:
                     if watch["date"] != target_date:
                         continue
                         
-                    w_movie = watch["movie"]
-                    w_branch = watch["venue_link_text"]
+                    w_movie = watch["movie"].strip().lower()
+                    w_branch = watch["venue_link_text"].strip().upper()
                     
                     if w_branch in available_data:
-                        matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
+                        matched_movie = next((m for m in available_data[w_branch] if w_movie in m.lower()), None)
                         
                         if matched_movie:
-                            alert_key = f"{matched_movie}_{w_branch}_{target_date}"
-                            
-                            if alert_key not in alerted_state:
-                                msg = (
-                                    f"🎬 Movie : {matched_movie}\n"
-                                    f"📅 Date : {target_date}\n"
-                                    f"🏢 Branch : {w_branch}\n"
-                                    f"✅ Status : BOOKABLE NOW!\n"
-                                    f"🔗 {URL}"
-                                )
-                                send_telegram_alert(msg)
-                                alerted_state[alert_key] = True
-                                time.sleep(2) # 2-second delay between Telegram alerts
-
-            with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
-                json.dump(alerted_state, f, ensure_ascii=False, indent=2)
+                            msg = (
+                                f"🎬 Movie : {matched_movie}\n"
+                                f"📅 Date : {target_date}\n"
+                                f"🏢 Branch : {w_branch}\n"
+                                f"✅ Status : BOOKABLE NOW!\n"
+                                f"🔗 {URL}"
+                            )
+                            send_telegram_alert(msg)
+                            print(f"-> ALARM SENT: {matched_movie} at {w_branch}")
+                            time.sleep(2) # 2-second delay between ALL Telegram alerts
+                        else:
+                            print(f"-> NO MATCH: '{watch['movie']}' not found at {w_branch}")
+                    else:
+                        print(f"-> NO MATCH: Branch '{w_branch}' not found in schedule")
                     
         except Exception as e:
             print(f"Execution Error: {e}")
