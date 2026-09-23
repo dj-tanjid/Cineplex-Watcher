@@ -32,7 +32,6 @@ def send_telegram_alert(msg):
 def parse_available_movies(html_content):
     soup = BeautifulSoup(html_content, 'html.parser')
     branch_data = {}
-    # Extract based on the exact DOM structure from the MHTML snapshot
     for block in soup.find_all('li', class_='bg-brand-surface-2'):
         header = block.find('header')
         if not header:
@@ -112,18 +111,25 @@ def main():
             print("Navigating to URL using cleared cookies...")
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
+            # Allow background Cloudflare verification to settle
+            page.wait_for_timeout(5000)
+            
             if "Just a moment" in page.title():
                 print("Cookie rejection: Still seeing Cloudflare challenge. Stopping.")
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
             
-            # Wait explicitly for the calendar numbers to attach to the DOM
-            try:
-                page.wait_for_selector('.type-block-title', state="attached", timeout=30000)
-                print("Calendar rendered successfully.")
-            except PlaywrightTimeout:
-                print("Calendar date buttons failed to render. Next.js API fetch timed out.")
+            # --- JS Evaluation: Bypasses Playwright's strict selector engine ---
+            calendar_rendered = False
+            for _ in range(10):
+                if page.evaluate("() => document.body.innerText.includes('All branches')"):
+                    calendar_rendered = True
+                    break
+                page.wait_for_timeout(2000)
+            
+            if not calendar_rendered:
+                print("Calendar date buttons failed to render.")
                 return
             
             for target_date in target_dates:
@@ -135,59 +141,67 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                # Locate the button using strict text filtering
-                date_btn = page.locator('button').filter(has_text=day).filter(has_text=month).first
+                # Native JS click: Bypasses visibility and bounding-box errors caused by horizontal scrolling
+                click_status = page.evaluate(f'''([d, m]) => {{
+                    const buttons = Array.from(document.querySelectorAll('button'));
+                    const targetBtn = buttons.find(b => b.innerText.includes(d) && b.innerText.includes(m));
+                    if (targetBtn) {{
+                        if (targetBtn.getAttribute('aria-pressed') !== 'true') {{
+                            targetBtn.click();
+                            return "clicked";
+                        }}
+                        return "active";
+                    }}
+                    return "not_found";
+                }}''', [day, month])
                 
-                try:
-                    # Explicitly wait for this specific button to exist in the DOM
-                    date_btn.wait_for(state="attached", timeout=10000)
-                    
-                    if date_btn.get_attribute('aria-pressed') != 'true':
-                        print(f"-> Switching calendar to {target_date}...")
-                        date_btn.click(force=True)
-                        page.wait_for_timeout(4000) # Give the API time to fetch movies for this date
-                    else:
-                        print(f"-> {target_date} is already the active tab.")
-                        
-                except PlaywrightTimeout:
+                if click_status == "not_found":
                     print(f"-> Date '{target_date}' not found on the calendar yet.")
                     continue
+                elif click_status == "clicked":
+                    print(f"-> Switching calendar to {target_date}...")
+                    # Give the Next.js API time to fetch movies for this specific date
+                    page.wait_for_timeout(4000) 
+                else:
+                    print(f"-> {target_date} is already the active tab.")
 
-                try:
-                    page.wait_for_selector('li.bg-brand-surface-2', state="attached", timeout=10000)
-                    available_data = parse_available_movies(page.content())
+                # Verify the schedule container actually populated via polling
+                schedule_rendered = False
+                for _ in range(5):
+                    if page.evaluate("() => document.querySelectorAll('li.bg-brand-surface-2').length > 0"):
+                        schedule_rendered = True
+                        break
+                    page.wait_for_timeout(1000)
                     
-                    if not available_data:
-                        print(f"-> Schedule is empty for {target_date}.")
+                if not schedule_rendered:
+                    print(f"-> Schedule is empty for {target_date}.")
+                    continue
+                    
+                available_data = parse_available_movies(page.content())
+                
+                for watch in watches:
+                    if watch["date"] != target_date:
                         continue
                         
-                    for watch in watches:
-                        if watch["date"] != target_date:
-                            continue
-                            
-                        w_movie = watch["movie"]
-                        w_branch = watch["venue_link_text"]
+                    w_movie = watch["movie"]
+                    w_branch = watch["venue_link_text"]
+                    
+                    if w_branch in available_data:
+                        matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
                         
-                        if w_branch in available_data:
-                            matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
+                        if matched_movie:
+                            alert_key = f"{matched_movie}_{w_branch}_{target_date}"
                             
-                            if matched_movie:
-                                alert_key = f"{matched_movie}_{w_branch}_{target_date}"
-                                
-                                if alert_key not in alerted_state:
-                                    msg = (
-                                        f"🎬 Movie : {matched_movie}\n"
-                                        f"📅 Date : {target_date}\n"
-                                        f"🏢 Branch : {w_branch}\n"
-                                        f"✅ Status : BOOKABLE NOW!\n"
-                                        f"🔗 {URL}"
-                                    )
-                                    send_telegram_alert(msg)
-                                    alerted_state[alert_key] = True
-
-                except PlaywrightTimeout:
-                    print(f"-> No movies scheduled yet for '{target_date}'.")
-                    continue
+                            if alert_key not in alerted_state:
+                                msg = (
+                                    f"🎬 Movie : {matched_movie}\n"
+                                    f"📅 Date : {target_date}\n"
+                                    f"🏢 Branch : {w_branch}\n"
+                                    f"✅ Status : BOOKABLE NOW!\n"
+                                    f"🔗 {URL}"
+                                )
+                                send_telegram_alert(msg)
+                                alerted_state[alert_key] = True
 
             with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(alerted_state, f, ensure_ascii=False, indent=2)
