@@ -111,7 +111,6 @@ def main():
             print("Navigating to URL using cleared cookies...")
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
-            # Allow background Cloudflare verification to settle
             page.wait_for_timeout(5000)
             
             if "Just a moment" in page.title():
@@ -120,16 +119,16 @@ def main():
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
             
-            # --- JS Evaluation: Bypasses Playwright's strict selector engine ---
+            # Use native DOM querying to see if the date numbers (.type-block-title) are attached
             calendar_rendered = False
             for _ in range(10):
-                if page.evaluate("() => document.body.innerText.includes('All branches')"):
+                if page.evaluate("() => document.querySelectorAll('.type-block-title').length > 0"):
                     calendar_rendered = True
                     break
                 page.wait_for_timeout(2000)
             
             if not calendar_rendered:
-                print("Calendar date buttons failed to render.")
+                print("Calendar date buttons failed to render. Next.js API fetch timed out.")
                 return
             
             for target_date in target_dates:
@@ -141,10 +140,10 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                # Native JS click: Bypasses visibility and bounding-box errors caused by horizontal scrolling
+                # Native JS click: Using textContent ignores the CSS uppercase text-transformation
                 click_status = page.evaluate(f'''([d, m]) => {{
                     const buttons = Array.from(document.querySelectorAll('button'));
-                    const targetBtn = buttons.find(b => b.innerText.includes(d) && b.innerText.includes(m));
+                    const targetBtn = buttons.find(b => b.textContent.includes(d) && b.textContent.includes(m));
                     if (targetBtn) {{
                         if (targetBtn.getAttribute('aria-pressed') !== 'true') {{
                             targetBtn.click();
@@ -160,12 +159,10 @@ def main():
                     continue
                 elif click_status == "clicked":
                     print(f"-> Switching calendar to {target_date}...")
-                    # Give the Next.js API time to fetch movies for this specific date
                     page.wait_for_timeout(4000) 
                 else:
                     print(f"-> {target_date} is already the active tab.")
 
-                # Verify the schedule container actually populated via polling
                 schedule_rendered = False
                 for _ in range(5):
                     if page.evaluate("() => document.querySelectorAll('li.bg-brand-surface-2').length > 0"):
