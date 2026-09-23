@@ -1,354 +1,139 @@
-"""
-Star Cineplex ticket availability watcher (stealth edition).
-
-Reads what to watch for from config.json.
-Cycles through User-Agents if blocked, and caches the successful 
-browser environment to prevent triggering Cloudflare on every run.
-"""
-
 import os
-import re
-import sys
 import json
-import logging
-import random
-import datetime
 import requests
-from playwright.sync_api import sync_playwright
-from playwright_stealth import Stealth
+from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from playwright_stealth import stealth_sync
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("cineplex-watcher")
+# --- Configurations ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+TARGET_DATE = os.getenv("TARGET_DATE") # e.g., "25 Sep" (Optional)
+URL = "https://starcineplex.com/showtimes"
+STATE_FILE = "storage_state.json"
+PREV_DATA_FILE = "previous_schedule.json"
 
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-
-LOGIN_URL = "https://ticket.cineplexbd.com/login"
-HOME_URL = "https://ticket.cineplexbd.com/home"
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug")
-STORAGE_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage_state.json")
-BROWSER_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_cfg.json")
-
-VIEWPORT = {"width": 1920, "height": 1080}
-
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15"
-]
-
-def load_watches() -> list[dict]:
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = json.load(f)
-    watches = config.get("watches", [])
-    if not watches:
-        raise ValueError("config.json has no entries under 'watches'.")
-    for w in watches:
-        d = datetime.date.fromisoformat(w["date"])
-        w["_month_name"] = d.strftime("%B")
-        w["_day"] = str(d.day)
-    return watches
-
-def send_telegram_message(text: str) -> None:
+def send_telegram_alert(text):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram credentials missing. Skipping alert.")
+        return
+        
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    resp = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=15)
-    resp.raise_for_status()
-
-def save_debug(page, label: str) -> None:
-    os.makedirs(DEBUG_DIR, exist_ok=True)
-    safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-    screenshot_path = os.path.join(DEBUG_DIR, f"{safe_label}.png")
-    html_path = os.path.join(DEBUG_DIR, f"{safe_label}.html")
     try:
-        page.screenshot(path=screenshot_path, full_page=True)
+        requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True
+        }, timeout=10)
     except Exception as e:
-        log.warning(f"Could not save screenshot for {label}: {e}")
-    try:
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(page.content())
-    except Exception as e:
-        log.warning(f"Could not save HTML for {label}: {e}")
-    log.info(f"Saved debug artifacts: {screenshot_path}, {html_path}")
+        print(f"Telegram alert failed: {e}")
 
-def bypass_cloudflare(page) -> None:
-    """Wait out the Cloudflare Turnstile 'Just a moment...' challenge."""
-    try:
-        if "Just a moment" in page.title():
-            log.info("Cloudflare challenge detected. Waiting for verification...")
-            page.wait_for_function("document.title !== 'Just a moment...'", timeout=45000)
-            page.wait_for_timeout(2000)
-            log.info("Cloudflare challenge bypassed.")
-    except Exception as e:
-        log.warning(f"Cloudflare handling timeout or error: {e}")
-
-def wait_for_preloader(page):
-    """Ensure transparent loading spinners aren't blocking clicks."""
-    try:
-        page.locator(".preloader, #preloader, .loader").wait_for(state="hidden", timeout=5000)
-    except Exception:
-        pass
-
-def is_login_page(page) -> bool:
-    if "login" in page.url.lower():
-        return True
-    return page.get_by_role("button", name="Guest Login").count() > 0
-
-def ensure_logged_in(page) -> None:
-    if not is_login_page(page):
-        return
-
-    for attempt in range(2):
-        log.warning("Landed on the login page -- (re)doing guest login.")
-        page.goto(LOGIN_URL, wait_until="domcontentloaded")
-        bypass_cloudflare(page)
-        page.wait_for_timeout(1500)
-        wait_for_preloader(page)
-
-        try:
-            page.get_by_role("button", name="Guest Login").click(timeout=30000)
-        except Exception:
-            if attempt == 1:
-                save_debug(page, "guest_login_button_not_found")
-                raise
+def parse_schedule(html_content):
+    soup = BeautifulSoup(html_content, 'html.parser')
+    branch_data = {}
+    
+    for block in soup.find_all('li', class_='bg-brand-surface-2'):
+        header = block.find('header')
+        if not header:
             continue
+            
+        b_code = header.find('span', class_='text-brand-primary')
+        b_name = header.find('h2', class_='type-subsection-title')
+        branch = f"{b_code.text.strip()} - {b_name.text.strip()}" if b_code and b_name else (b_name.text.strip() if b_name else "Unknown Branch")
+        
+        branch_data[branch] = {}
+        
+        for movie in block.find_all('li', class_='grid'):
+            title_tag = movie.find('h3', class_='type-card-title')
+            if not title_tag or not title_tag.find('a'):
+                continue
+                
+            movie_title = title_tag.find('a').text.strip()
+            times = []
+            
+            for link in movie.find_all('a', class_='chip'):
+                aria_label = link.get('aria-label', '')
+                if aria_label:
+                    times.append(aria_label.split(',')[0].strip())
+                elif link.find('span', class_='tabular'):
+                    times.append(link.find('span', class_='tabular').text.strip())
+            
+            if times:
+                branch_data[branch][movie_title] = times
+                
+    return branch_data
 
-        try:
-            page.wait_for_url(lambda url: "login" not in url.lower(), timeout=45000)
-        except Exception:
-            if attempt == 1:
-                save_debug(page, "guest_login_did_not_leave_login_page")
-                raise RuntimeError("Guest login click did not navigate away from /login")
-            log.warning("Guest login still stuck after 45s, retrying from scratch.")
+def format_update_message(current_data, old_data):
+    if current_data == old_data:
+        return None
+        
+    msg = ["🎬 *Star Cineplex Schedule Update* 🎬\n"]
+    for branch, movies in current_data.items():
+        if not movies:
             continue
-
-        page.wait_for_load_state("domcontentloaded")
-        page.wait_for_timeout(1500)
-        return
-
-def select_venue(page, venue_text: str, previous_venue: str = None) -> None:
-    if is_login_page(page):
-        raise RuntimeError("select_venue called while on the login page")
+        msg.append(f"📍 *{branch}*")
+        for movie, times in movies.items():
+            msg.append(f"🍿 _{movie}_:\n  ⏰ `{', '.join(times)}`")
+        msg.append("")
         
-    wait_for_preloader(page)
-    modal = page.locator("#location_modal")
-    menu_opened = False
-    
-    # Check if the modal is already magically open
-    if modal.count() > 0 and modal.is_visible():
-        menu_opened = True
-        
-    # Attempt 1: Click the header text of the PREVIOUS venue to open the menu
-    if not menu_opened and previous_venue:
-        try:
-            prev_el = page.get_by_text(previous_venue).first
-            if prev_el.is_visible():
-                prev_el.click(timeout=2000)
-                page.wait_for_timeout(1000)
-                menu_opened = True
-        except Exception:
-            pass
-
-    # Attempt 2: Try standard layout buttons (pins, toggles)
-    if not menu_opened:
-        for sel in ["[data-target*='location']", "[data-bs-target*='location']", ".fa-map-marker-alt", ".location-btn"]:
-            try:
-                el = page.locator(sel).first
-                if el.is_visible():
-                    el.click(timeout=2000)
-                    page.wait_for_timeout(1000)
-                    menu_opened = True
-                    break
-            except Exception:
-                pass
-                
-    # Attempt 3: JavaScript injection fallback
-    if not menu_opened:
-        try:
-            page.evaluate("if(typeof $ !== 'undefined') $('#location_modal').modal('show')")
-            page.wait_for_timeout(1500)
-        except Exception:
-            pass
-
-    # TARGET ISOLATION: Use .last so we click the link INSIDE the menu, not the display header!
-    venue_target = page.get_by_text(venue_text, exact=False).last
-    
-    try:
-        venue_target.wait_for(state="visible", timeout=15000)
-    except Exception:
-        raise TimeoutError(f"Venue link '{venue_text}' took too long to appear. (Site lag or menu didn't open?)")
-
-    for attempt in range(2):
-        try:
-            venue_target.click(timeout=8000)
-            break
-        except Exception:
-            if attempt == 1:
-                venue_target.click(timeout=8000, force=True)
-                
-    page.wait_for_timeout(1500)
-
-def check_one(page, watch: dict, previous_venue: str = None) -> bool:
-    page.goto(HOME_URL, wait_until="domcontentloaded")
-    bypass_cloudflare(page)
-    page.wait_for_timeout(1500)
-    ensure_logged_in(page)
-
-    try:
-        select_venue(page, watch["venue_link_text"], previous_venue)
-    except Exception as e:
-        log.warning(f"Venue selection failed for {watch['venue_link_text']!r}: {e}. NUKING local storage and retrying.")
-        try:
-            # NUCLEAR FALLBACK: Erase memory of previous venues so the modal naturally pops up on reload
-            page.evaluate("localStorage.clear(); sessionStorage.clear();")
-            page.goto(HOME_URL, wait_until="domcontentloaded")
-            bypass_cloudflare(page)
-            page.wait_for_timeout(2000)
-            ensure_logged_in(page)
-            # Pass None for previous_venue because the state is fully wiped
-            select_venue(page, watch["venue_link_text"], None) 
-        except Exception:
-            save_debug(page, f"venue_not_found_{watch['venue_link_text']}")
-            raise
-
-    page.wait_for_load_state("domcontentloaded")
-    wait_for_preloader(page)
-    
-    # ---- SMART DATE BUTTON WAITING ----
-    day = watch['_day']
-    month_short = watch['_month_name'][:3]
-    pattern = re.compile(rf"0?{day}\s*{month_short}", re.IGNORECASE)
-    date_btn = page.get_by_text(pattern)
-    
-    try:
-        date_btn.first.wait_for(state="visible", timeout=15000)
-    except Exception:
-        pass 
-
-    if date_btn.count() > 0 and date_btn.first.is_visible():
-        try:
-            date_btn.first.click(timeout=8000)
-            log.info(f"Clicked direct date button for {watch['date']}")
-        except Exception as e:
-            log.warning(f"Found date button for {watch['date']} but couldn't click: {e}")
-            return False
-    else:
-        log.info(f"[{watch['movie']} / {watch['date']}] Date button not present on page. Not bookable yet.")
-        return False
-
-    # --- WAIT FOR HIGH TRAFFIC MOVIE LIST LOADING ---
-    page.wait_for_load_state("domcontentloaded")
-    wait_for_preloader(page)
-    
-    try:
-        page.wait_for_load_state("networkidle", timeout=15000)
-    except Exception:
-        pass
-
-    try:
-        page.locator(".movie-thumbnail").first.wait_for(state="visible", timeout=15000)
-    except Exception:
-        log.info(f"No movie thumbnails appeared after 15s. The date might be completely empty or the site is lagging.")
-
-    page.wait_for_timeout(2000)
-    content = page.content()
-
-    if watch["movie"].lower() not in content.lower():
-        log.info(f"[{watch['movie']} / {watch['date']}] not listed yet.")
-        return False
-
-    lowered = content.lower()
-    looks_bookable = "book" in lowered and "coming soon" not in lowered
-    log.info(f"[{watch['movie']} / {watch['date']}] listed, bookable={looks_bookable}")
-    return looks_bookable
+    return "\n".join(msg)[:4000] # Hard cap to prevent Telegram API rejection
 
 def main():
-    watches = load_watches()
-    any_errors = False
-    
-    current_ua = random.choice(USER_AGENTS)
-    if os.path.exists(BROWSER_CFG_PATH):
-        try:
-            with open(BROWSER_CFG_PATH, "r") as f:
-                current_ua = json.load(f).get("user_agent", current_ua)
-            log.info("Loaded cached browser configuration.")
-        except Exception:
-            pass
-
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=False, 
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-
-        context_args = {
-            "viewport": VIEWPORT,
-            "user_agent": current_ua
-        }
+        # Headed execution (headless=False) is crucial for bypassing Cloudflare on CI runners
+        browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
-        if os.path.exists(STORAGE_STATE_PATH):
-            log.info("Reusing saved session from storage_state.json.")
-            context_args["storage_state"] = STORAGE_STATE_PATH
-
+        context_args = {"viewport": {"width": 1280, "height": 720}}
+        if os.path.exists(STATE_FILE):
+            context_args["storage_state"] = STATE_FILE
+            
         context = browser.new_context(**context_args)
-        Stealth().apply_stealth_sync(context)
         page = context.new_page()
-
+        stealth_sync(page)
+        
         try:
-            page.goto(HOME_URL, wait_until="domcontentloaded")
-            bypass_cloudflare(page)
-            page.wait_for_timeout(1000)
-            ensure_logged_in(page)
+            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
-            with open(BROWSER_CFG_PATH, "w") as f:
-                json.dump({"user_agent": current_ua}, f)
-        except Exception:
-            save_debug(page, "initial_login_failed")
+            # Wait for thumbnails and network idle to handle high-traffic delays safely
+            page.wait_for_load_state('networkidle')
+            
+            # Click specific date button directly if provided
+            if TARGET_DATE:
+                try:
+                    date_btn = page.locator(f'button:has-text("{TARGET_DATE}")')
+                    if date_btn.is_visible():
+                        date_btn.click()
+                        page.wait_for_load_state('networkidle')
+                except PlaywrightTimeout:
+                    print(f"Target date '{TARGET_DATE}' not found on the interface.")
+
+            # Ensure the specific branch DOM blocks are fully rendered
+            page.wait_for_selector('li.bg-brand-surface-2', timeout=30000)
+            
+            # Process Data
+            schedule_data = parse_schedule(page.content())
+            
+            # Save session footprint to accelerate future Cloudflare checks
+            context.storage_state(path=STATE_FILE)
+            
+            old_data = {}
+            if os.path.exists(PREV_DATA_FILE):
+                with open(PREV_DATA_FILE, 'r', encoding='utf-8') as f:
+                    old_data = json.load(f)
+            
+            alert_msg = format_update_message(schedule_data, old_data)
+            
+            if alert_msg:
+                send_telegram_alert(alert_msg)
+                with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(schedule_data, f, ensure_ascii=False, indent=2)
+                    
+        except Exception as e:
+            print(f"Execution Error: {e}")
+        finally:
+            context.close()
             browser.close()
-            
-            if os.path.exists(BROWSER_CFG_PATH):
-                os.remove(BROWSER_CFG_PATH)
-            raise
-
-        try:
-            context.storage_state(path=STORAGE_STATE_PATH)
-        except Exception:
-            log.warning("Could not save session state to storage_state.json.")
-
-        # Track previous venue across loop iterations to cleanly open the menu
-        previous_venue = None
-
-        for watch in watches:
-            try:
-                available = check_one(page, watch, previous_venue)
-                previous_venue = watch["venue_link_text"]
-            except Exception as e:
-                log.error(f"Check failed for {watch}: {e}")
-                any_errors = True
-                previous_venue = None  # Reset tracking on failure 
-                continue
-
-            if available:
-                msg = (
-                    f"🎬 Movie : {watch['movie']}\n"
-                    f"📅 Date : {watch['date']}\n"
-                    f"🏢 Branch : {watch['venue_link_text']}\n"
-                    f"✅ Status : BOOKABLE NOW!\n"
-                    f"🔗 {HOME_URL}"
-                )
-                log.info(msg)
-                send_telegram_message(msg)
-
-        try:
-            context.storage_state(path=STORAGE_STATE_PATH)
-        except Exception:
-            log.warning("Could not save session state to storage_state.json.")
-
-        browser.close()
-
-    if any_errors:
-        sys.exit(1)
 
 if __name__ == "__main__":
     main()
