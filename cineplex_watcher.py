@@ -4,7 +4,6 @@ import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from playwright_stealth import stealth_sync
-import re
 
 # --- Configurations ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -67,7 +66,6 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
         
-        # Explicit Linux User-Agent to match the GitHub Actions Ubuntu runner OS
         context_args = {
             "viewport": {"width": 1280, "height": 720},
             "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -88,16 +86,15 @@ def main():
             if "Just a moment" in page.title():
                 print("Cloudflare challenge detected. Initiating targeted bypass...")
                 page.bring_to_front()
-                page.wait_for_timeout(4000) # Allow Turnstile JS to execute and render the iframe
+                page.wait_for_timeout(4000) 
                 
                 try:
-                    # Locate the Cloudflare Turnstile iframe dynamically
-                    cf_iframe = page.locator('iframe').filter(has_attr="src", re=re.compile("cloudflare", re.IGNORECASE)).first
+                    # FIXED: Using correct Playwright CSS selector syntax for attributes
+                    cf_iframe = page.locator('iframe[src*="cloudflare"]').first
                     if cf_iframe.is_visible(timeout=5000):
                         print("Found Turnstile iframe. Calculating coordinates...")
                         box = cf_iframe.bounding_box()
                         if box:
-                            # Move mouse realistically to the iframe center and click
                             target_x = box["x"] + box["width"] / 2
                             target_y = box["y"] + box["height"] / 2
                             page.mouse.move(target_x, target_y, steps=10)
@@ -108,7 +105,6 @@ def main():
                 except Exception as e:
                     print(f"Could not interact with Turnstile widget: {e}")
                 
-                # Poll for successful resolution
                 cleared = False
                 for _ in range(15): 
                     if "Just a moment" not in page.title():
