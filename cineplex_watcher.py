@@ -4,7 +4,6 @@ import time
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
-from playwright_stealth import stealth_sync
 
 # --- Configurations ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -93,9 +92,9 @@ def main():
         return
 
     with sync_playwright() as p:
+        # We drop the --disable-blink-features=AutomationControlled flag here so Playwright remains stable
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
-        # --- CRITICAL FIX: Match Bangladesh Timezone to prevent React Hydration Crashes ---
         context_args = {
             "viewport": {"width": 1280, "height": 720},
             "user_agent": user_agent,
@@ -125,9 +124,8 @@ def main():
             
         context.add_cookies(pw_cookies)
         page = context.new_page()
-        stealth_sync(page)
         
-        # Listeners to catch silent React/Next.js frontend crashes
+        # Keep diagnostic listeners
         page.on("console", lambda msg: print(f"-> [Browser {msg.type.upper()}] {msg.text}") if msg.type in ["error", "warning"] else None)
         page.on("pageerror", lambda exc: print(f"-> [Frontend Exception] {exc}"))
         
@@ -161,7 +159,6 @@ def main():
             
             if not calendar_rendered:
                 print("Calendar date buttons failed to render completely.")
-                # Fallback text dump to see what rendered instead
                 print(page.evaluate("() => document.body.innerText.substring(0, 1000)"))
                 return
             
