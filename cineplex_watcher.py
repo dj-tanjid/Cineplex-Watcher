@@ -102,23 +102,32 @@ def main():
         
         context = browser.new_context(**context_args)
         
+        # 1. Perfectly map cookie flags so Playwright doesn't drop the clearance for API requests
         pw_cookies = []
         for c in cf_cookies:
-            pw_cookies.append({
+            cookie = {
                 "name": c["name"],
                 "value": c["value"],
                 "domain": c["domain"],
                 "path": c.get("path", "/")
-            })
+            }
+            if "secure" in c: cookie["secure"] = c["secure"]
+            if "httpOnly" in c: cookie["httpOnly"] = c["httpOnly"]
+            if "sameSite" in c and c["sameSite"] in ["Strict", "Lax", "None"]:
+                cookie["sameSite"] = c["sameSite"]
+            if "expires" in c: cookie["expires"] = c["expires"]
+            pw_cookies.append(cookie)
+            
         context.add_cookies(pw_cookies)
-        
         page = context.new_page()
         stealth_sync(page)
+        
+        # Passive Network Monitor to detect if Cloudflare is blocking the Next.js API
+        page.on("response", lambda res: print(f"-> [API Blocked] {res.status} {res.url}") if res.status in [403, 503] else None)
         
         try:
             print("Navigating to URL using cleared cookies...")
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            
             page.wait_for_timeout(5000)
             
             if "Just a moment" in page.title():
@@ -128,14 +137,25 @@ def main():
             print(f"Page loaded cleanly. Title: {page.title()}")
             
             calendar_rendered = False
-            for _ in range(10):
+            for _ in range(8):
                 if page.evaluate("() => document.querySelectorAll('.type-block-title').length > 0"):
                     calendar_rendered = True
                     break
                 page.wait_for_timeout(2000)
             
+            # 2. Hydration Fallback: If the API hung up, force a clean refresh
             if not calendar_rendered:
-                print("Calendar date buttons failed to render. Next.js API fetch timed out.")
+                print("Calendar dates didn't render. Triggering hydration reload...")
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(5000)
+                for _ in range(8):
+                    if page.evaluate("() => document.querySelectorAll('.type-block-title').length > 0"):
+                        calendar_rendered = True
+                        break
+                    page.wait_for_timeout(2000)
+            
+            if not calendar_rendered:
+                print("Calendar date buttons failed to render completely.")
                 return
             
             for target_date in target_dates:
@@ -147,7 +167,6 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                # Native JS click: Using textContent ignores the CSS uppercase text-transformation
                 click_status = page.evaluate(f'''([d, m]) => {{
                     const buttons = Array.from(document.querySelectorAll('button'));
                     const targetBtn = buttons.find(b => b.textContent.includes(d) && b.textContent.includes(m));
