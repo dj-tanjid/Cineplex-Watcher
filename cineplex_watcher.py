@@ -47,7 +47,7 @@ def parse_available_movies(html_content):
     return branch_data
 
 def get_cloudflare_clearance(retries=3):
-    print("Requesting Cloudflare clearance via FlareSolverr...")
+    print("Requesting Cloudflare clearance via FlareSolverr Docker service...")
     for attempt in range(1, retries + 1):
         try:
             print(f"-> Attempt {attempt}/{retries} to solve Turnstile...")
@@ -95,14 +95,19 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
+        # --- CRITICAL FIX: Match Bangladesh Timezone to prevent React Hydration Crashes ---
         context_args = {
             "viewport": {"width": 1280, "height": 720},
-            "user_agent": user_agent
+            "user_agent": user_agent,
+            "timezone_id": "Asia/Dhaka", 
+            "locale": "en-US",
+            "extra_http_headers": {
+                "Accept-Language": "en-US,en;q=0.9"
+            }
         }
         
         context = browser.new_context(**context_args)
         
-        # 1. Perfectly map cookie flags so Playwright doesn't drop the clearance for API requests
         pw_cookies = []
         for c in cf_cookies:
             cookie = {
@@ -122,8 +127,9 @@ def main():
         page = context.new_page()
         stealth_sync(page)
         
-        # Passive Network Monitor to detect if Cloudflare is blocking the Next.js API
-        page.on("response", lambda res: print(f"-> [API Blocked] {res.status} {res.url}") if res.status in [403, 503] else None)
+        # Listeners to catch silent React/Next.js frontend crashes
+        page.on("console", lambda msg: print(f"-> [Browser {msg.type.upper()}] {msg.text}") if msg.type in ["error", "warning"] else None)
+        page.on("pageerror", lambda exc: print(f"-> [Frontend Exception] {exc}"))
         
         try:
             print("Navigating to URL using cleared cookies...")
@@ -143,7 +149,6 @@ def main():
                     break
                 page.wait_for_timeout(2000)
             
-            # 2. Hydration Fallback: If the API hung up, force a clean refresh
             if not calendar_rendered:
                 print("Calendar dates didn't render. Triggering hydration reload...")
                 page.reload(wait_until="domcontentloaded", timeout=60000)
@@ -156,6 +161,8 @@ def main():
             
             if not calendar_rendered:
                 print("Calendar date buttons failed to render completely.")
+                # Fallback text dump to see what rendered instead
+                print(page.evaluate("() => document.body.innerText.substring(0, 1000)"))
                 return
             
             for target_date in target_dates:
