@@ -116,19 +116,26 @@ def main():
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
-            
-            # Give the Next.js React app a few seconds to hydrate the calendar buttons
             page.wait_for_timeout(4000) 
             
-            # --- Proceed with Scraping ---
             for target_date in target_dates:
                 print(f"\nChecking schedule for: {target_date}")
+                
+                # target_date format is expected to be "24 Sep"
+                # Split it into "24" and "Sep" to match the span tags
                 try:
-                    # 1. Click the specific date
-                    date_btn = page.locator(f'button:has-text("{target_date}")').first
+                    day, month = target_date.split(" ")
+                except ValueError:
+                    print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
+                    continue
+
+                try:
+                    # Locate the button that contains BOTH the day span and the month span
+                    date_btn = page.locator(f'button:has(span:has-text("{day}")):has(span:has-text("{month}"))').first
+                    
                     if date_btn.is_visible():
                         date_btn.click()
-                        page.wait_for_timeout(3000) # Wait for the background API to fetch movies
+                        page.wait_for_timeout(3000)
                     else:
                         print(f"-> Date '{target_date}' not found on the calendar yet.")
                         continue
@@ -137,7 +144,6 @@ def main():
                     continue
 
                 try:
-                    # 2. Wait for movies to appear ONLY for the date we just clicked
                     page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=10000)
                     available_data = parse_available_movies(page.content())
                     
@@ -170,8 +176,6 @@ def main():
                                     alerted_state[alert_key] = True
 
                 except PlaywrightTimeout:
-                    # If this triggers, it means the clicked date has NO movies scheduled yet.
-                    # We catch it gracefully and continue to check the next date in your config.
                     print(f"-> No movies scheduled yet for '{target_date}'.")
                     continue
 
