@@ -79,7 +79,6 @@ def main():
         with open(PREV_DATA_FILE, 'r', encoding='utf-8') as f:
             alerted_state = json.load(f)
 
-    # 1. Ask the Docker service to solve the challenge
     cf_cookies, user_agent = get_cloudflare_clearance()
     if not cf_cookies:
         print("Could not bypass Cloudflare. Exiting run.")
@@ -88,7 +87,6 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
-        # 2. Inject the EXACT User-Agent that FlareSolverr used to solve the Turnstile
         context_args = {
             "viewport": {"width": 1280, "height": 720},
             "user_agent": user_agent
@@ -96,10 +94,8 @@ def main():
         
         context = browser.new_context(**context_args)
         
-        # 3. Inject the clearance cookies into Playwright
         pw_cookies = []
         for c in cf_cookies:
-            # We only pull the strict essentials to avoid Playwright rejecting mismatched flags
             pw_cookies.append({
                 "name": c["name"],
                 "value": c["value"],
@@ -113,7 +109,6 @@ def main():
         
         try:
             print("Navigating to URL using cleared cookies...")
-            # Cloudflare should completely ignore Playwright now since the IP/Cookie pair is verified
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
             if "Just a moment" in page.title():
@@ -121,7 +116,22 @@ def main():
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
-            page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
+            
+            # --- Diagnostic Block ---
+            try:
+                page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=20000)
+            except PlaywrightTimeout:
+                print("\n=== DOM TIMEOUT DIAGNOSTIC DUMP ===")
+                print("The page loaded, but the expected branch containers (li.bg-brand-surface-2) never appeared.")
+                print("--- VISIBLE TEXT ON PAGE ---")
+                try:
+                    print(page.locator("body").inner_text()[:2000])
+                except Exception:
+                    print("Could not extract body text.")
+                print("--- HTML SOURCE (First 3000 chars) ---")
+                print(page.content()[:3000])
+                print("===================================\n")
+                return # Exit gracefully to read logs
             
             # --- Proceed with Scraping ---
             for target_date in target_dates:
