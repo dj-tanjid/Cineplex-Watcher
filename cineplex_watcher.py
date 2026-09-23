@@ -4,6 +4,7 @@ import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from playwright_stealth import stealth_sync
+import re
 
 # --- Configurations ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -64,11 +65,13 @@ def main():
             alerted_state = json.load(f)
 
     with sync_playwright() as p:
-        # Added --disable-blink-features=AutomationControlled to strip out Chrome's automated flags
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
         
-        # Removed the forced Windows User-Agent to avoid OS mismatch detection on the Linux runner
-        context_args = {"viewport": {"width": 1280, "height": 720}}
+        # Explicit Linux User-Agent to match the GitHub Actions Ubuntu runner OS
+        context_args = {
+            "viewport": {"width": 1280, "height": 720},
+            "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
         
         if os.path.exists(STATE_FILE):
             context_args["storage_state"] = STATE_FILE
@@ -83,26 +86,42 @@ def main():
             
             # --- Active Cloudflare Challenge Bypass ---
             if "Just a moment" in page.title():
-                print("Cloudflare challenge detected. Initiating humanized bypass...")
-                page.wait_for_timeout(3000)
+                print("Cloudflare challenge detected. Initiating targeted bypass...")
+                page.bring_to_front()
+                page.wait_for_timeout(4000) # Allow Turnstile JS to execute and render the iframe
                 
-                # Simulate human mouse movements across the screen
-                page.mouse.move(100, 100)
-                page.wait_for_timeout(500)
-                page.mouse.move(400, 300)
-                page.wait_for_timeout(500)
+                try:
+                    # Locate the Cloudflare Turnstile iframe dynamically
+                    cf_iframe = page.locator('iframe').filter(has_attr="src", re=re.compile("cloudflare", re.IGNORECASE)).first
+                    if cf_iframe.is_visible(timeout=5000):
+                        print("Found Turnstile iframe. Calculating coordinates...")
+                        box = cf_iframe.bounding_box()
+                        if box:
+                            # Move mouse realistically to the iframe center and click
+                            target_x = box["x"] + box["width"] / 2
+                            target_y = box["y"] + box["height"] / 2
+                            page.mouse.move(target_x, target_y, steps=10)
+                            page.wait_for_timeout(500)
+                            page.mouse.click(target_x, target_y)
+                    else:
+                        print("Turnstile iframe not visible. Relying on passive wait...")
+                except Exception as e:
+                    print(f"Could not interact with Turnstile widget: {e}")
                 
-                # Attempt to click the center of the screen where the Turnstile widget typically renders
-                page.mouse.click(640, 360)
-                
-                # Poll the page title to see if we successfully bypassed it
-                for _ in range(20): 
+                # Poll for successful resolution
+                cleared = False
+                for _ in range(15): 
                     if "Just a moment" not in page.title():
                         print(f"Cloudflare cleared! New title: {page.title()}")
+                        cleared = True
                         break
                     page.wait_for_timeout(2000)
+                
+                if not cleared:
+                    raise Exception("Failed to bypass Cloudflare Turnstile. IP is likely hard-blocked by GitHub Actions.")
+
             else:
-                print(f"Page loaded without challenge. Title: {page.title()}")
+                print(f"Page loaded cleanly. Title: {page.title()}")
 
             # --- Proceed with Scraping ---
             page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
