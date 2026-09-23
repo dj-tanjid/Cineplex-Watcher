@@ -1,9 +1,7 @@
 import os
 import json
 import time
-import random
 import requests
-from curl_cffi import requests as cffi_requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from playwright_stealth import stealth_sync
@@ -15,6 +13,7 @@ URL = "https://starcineplex.com/showtimes"
 STATE_FILE = "storage_state.json"
 PREV_DATA_FILE = "alerted_history.json"
 CONFIG_FILE = "config.json"
+FLARESOLVERR_URL = "http://localhost:8191/v1"
 
 def send_telegram_alert(msg):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -47,50 +46,30 @@ def parse_available_movies(html_content):
                 branch_data[branch_acronym].append(title_tag.find('a').text.strip())
     return branch_data
 
-def get_cloudflare_clearance():
-    print("Requesting Cloudflare clearance via curl_cffi TLS impersonation...")
-    # Cycle through modern fingerprints to bypass the TLS check
-    browsers = ["chrome124", "chrome120", "edge101", "safari15_5"]
-    random.shuffle(browsers)
-    
-    for browser in browsers:
+def get_cloudflare_clearance(retries=3):
+    print("Requesting Cloudflare clearance via FlareSolverr...")
+    for attempt in range(1, retries + 1):
         try:
-            print(f"-> Trying TLS fingerprint: {browser}...")
-            session = cffi_requests.Session(impersonate=browser)
+            print(f"-> Attempt {attempt}/{retries} to solve Turnstile...")
+            res = requests.post(FLARESOLVERR_URL, json={
+                "cmd": "request.get",
+                "url": URL,
+                "maxTimeout": 60000
+            }, timeout=65)
             
-            # Mimic standard human navigation headers
-            session.headers.update({
-                "Accept-Language": "en-US,en;q=0.9",
-                "Sec-Ch-Ua-Mobile": "?0",
-                "Sec-Fetch-Dest": "document",
-                "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Site": "none",
-                "Sec-Fetch-User": "?1",
-                "Upgrade-Insecure-Requests": "1"
-            })
-            
-            res = session.get(URL, timeout=20)
-            
-            if res.status_code == 200 and "Just a moment" not in res.text and "cf-browser-verification" not in res.text:
-                print(f"Clearance acquired successfully using {browser}!")
-                
-                cookies = []
-                for c in session.cookies.jar:
-                    cookies.append({
-                        "name": c.name,
-                        "value": c.value,
-                        "domain": c.domain,
-                        "path": c.path
-                    })
-                
-                user_agent = session.headers.get("User-Agent")
-                return cookies, user_agent
+            data = res.json()
+            if data.get("status") == "ok":
+                print("Clearance acquired successfully!")
+                return data["solution"]["cookies"], data["solution"]["userAgent"]
             else:
-                print(f"-> {browser} hit Cloudflare challenge. Retrying next fingerprint...")
-                time.sleep(2)
+                print(f"FlareSolverr failed on attempt {attempt}: {data.get('message')}")
         except Exception as e:
-            print(f"-> Error with {browser}: {e}")
-    
+            print(f"Connection to FlareSolverr failed: {e}")
+        
+        if attempt < retries:
+            print("Retrying in 5 seconds...")
+            time.sleep(5)
+            
     return None, None
 
 def main():
@@ -108,16 +87,14 @@ def main():
         with open(PREV_DATA_FILE, 'r', encoding='utf-8') as f:
             alerted_state = json.load(f)
 
-    # 1. Bypass Cloudflare purely via socket-level TLS impersonation
     cf_cookies, user_agent = get_cloudflare_clearance()
     if not cf_cookies:
-        print("Could not bypass Cloudflare. Exiting run.")
+        print("Could not bypass Cloudflare after all retries. Exiting run.")
         return
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
         
-        # 2. Match the exact fingerprint User-Agent that successfully cleared the challenge
         context_args = {
             "viewport": {"width": 1280, "height": 720},
             "user_agent": user_agent
@@ -141,6 +118,7 @@ def main():
         try:
             print("Navigating to URL using cleared cookies...")
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+            
             page.wait_for_timeout(5000)
             
             if "Just a moment" in page.title():
@@ -169,6 +147,7 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
+                # Native JS click: Using textContent ignores the CSS uppercase text-transformation
                 click_status = page.evaluate(f'''([d, m]) => {{
                     const buttons = Array.from(document.querySelectorAll('button'));
                     const targetBtn = buttons.find(b => b.textContent.includes(d) && b.textContent.includes(m));
