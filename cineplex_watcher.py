@@ -117,59 +117,63 @@ def main():
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
             
-            # --- Diagnostic Block ---
-            try:
-                page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=20000)
-            except PlaywrightTimeout:
-                print("\n=== DOM TIMEOUT DIAGNOSTIC DUMP ===")
-                print("The page loaded, but the expected branch containers (li.bg-brand-surface-2) never appeared.")
-                print("--- VISIBLE TEXT ON PAGE ---")
-                try:
-                    print(page.locator("body").inner_text()[:2000])
-                except Exception:
-                    print("Could not extract body text.")
-                print("--- HTML SOURCE (First 3000 chars) ---")
-                print(page.content()[:3000])
-                print("===================================\n")
-                return # Exit gracefully to read logs
+            # Give the Next.js React app a few seconds to hydrate the calendar buttons
+            page.wait_for_timeout(4000) 
             
             # --- Proceed with Scraping ---
             for target_date in target_dates:
+                print(f"\nChecking schedule for: {target_date}")
                 try:
+                    # 1. Click the specific date
                     date_btn = page.locator(f'button:has-text("{target_date}")').first
                     if date_btn.is_visible():
                         date_btn.click()
-                        page.wait_for_timeout(3000) 
+                        page.wait_for_timeout(3000) # Wait for the background API to fetch movies
+                    else:
+                        print(f"-> Date '{target_date}' not found on the calendar yet.")
+                        continue
                 except PlaywrightTimeout:
-                    print(f"Date '{target_date}' not available yet.")
+                    print(f"-> Date '{target_date}' button not available.")
                     continue
 
-                page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
-                available_data = parse_available_movies(page.content())
-                
-                for watch in watches:
-                    if watch["date"] != target_date:
+                try:
+                    # 2. Wait for movies to appear ONLY for the date we just clicked
+                    page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=10000)
+                    available_data = parse_available_movies(page.content())
+                    
+                    if not available_data:
+                        print(f"-> Schedule is empty for {target_date}.")
                         continue
                         
-                    w_movie = watch["movie"]
-                    w_branch = watch["venue_link_text"]
-                    
-                    if w_branch in available_data:
-                        matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
-                        
-                        if matched_movie:
-                            alert_key = f"{matched_movie}_{w_branch}_{target_date}"
+                    for watch in watches:
+                        if watch["date"] != target_date:
+                            continue
                             
-                            if alert_key not in alerted_state:
-                                msg = (
-                                    f"🎬 Movie : {matched_movie}\n"
-                                    f"📅 Date : {target_date}\n"
-                                    f"🏢 Branch : {w_branch}\n"
-                                    f"✅ Status : BOOKABLE NOW!\n"
-                                    f"🔗 {URL}"
-                                )
-                                send_telegram_alert(msg)
-                                alerted_state[alert_key] = True
+                        w_movie = watch["movie"]
+                        w_branch = watch["venue_link_text"]
+                        
+                        if w_branch in available_data:
+                            matched_movie = next((m for m in available_data[w_branch] if w_movie.lower() in m.lower()), None)
+                            
+                            if matched_movie:
+                                alert_key = f"{matched_movie}_{w_branch}_{target_date}"
+                                
+                                if alert_key not in alerted_state:
+                                    msg = (
+                                        f"🎬 Movie : {matched_movie}\n"
+                                        f"📅 Date : {target_date}\n"
+                                        f"🏢 Branch : {w_branch}\n"
+                                        f"✅ Status : BOOKABLE NOW!\n"
+                                        f"🔗 {URL}"
+                                    )
+                                    send_telegram_alert(msg)
+                                    alerted_state[alert_key] = True
+
+                except PlaywrightTimeout:
+                    # If this triggers, it means the clicked date has NO movies scheduled yet.
+                    # We catch it gracefully and continue to check the next date in your config.
+                    print(f"-> No movies scheduled yet for '{target_date}'.")
+                    continue
 
             with open(PREV_DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(alerted_state, f, ensure_ascii=False, indent=2)
