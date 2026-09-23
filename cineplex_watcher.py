@@ -65,7 +65,12 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False, args=["--no-sandbox", "--disable-gpu"])
-        context_args = {"viewport": {"width": 1280, "height": 720}}
+        
+        # Injecting a modern, realistic User-Agent is crucial for CI environments
+        context_args = {
+            "viewport": {"width": 1280, "height": 720},
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
         
         if os.path.exists(STATE_FILE):
             context_args["storage_state"] = STATE_FILE
@@ -75,23 +80,32 @@ def main():
         stealth_sync(page)
         
         try:
+            print("Navigating to URL...")
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             
-            # Wait up to 60 seconds for Cloudflare to clear and the main content to render
-            page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=60000)
+            # Diagnostic check to see if we hit Cloudflare
+            print(f"Page loaded. Current Title: {page.title()}")
+            
+            try:
+                page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=60000)
+            except PlaywrightTimeout:
+                # DUMP HTML TO LOGS FOR DEBUGGING
+                print("\n--- TIMEOUT ERROR: SELECTOR NOT FOUND ---")
+                print("Dumping the first 2000 characters of the page HTML to see what is blocking us:")
+                print(page.content()[:2000])
+                print("------------------------------------------\n")
+                raise # Re-raise to trigger the exception block below
             
             for target_date in target_dates:
                 try:
                     date_btn = page.locator(f'button:has-text("{target_date}")').first
                     if date_btn.is_visible():
                         date_btn.click()
-                        # Short fixed wait for the Single Page Application (React/Vue) to re-render the DOM
                         page.wait_for_timeout(3000) 
                 except PlaywrightTimeout:
                     print(f"Date '{target_date}' not available yet.")
                     continue
 
-                # Ensure branch containers are visible again after clicking the date
                 page.wait_for_selector('li.bg-brand-surface-2', state="visible", timeout=30000)
                 available_data = parse_available_movies(page.content())
                 
