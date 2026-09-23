@@ -32,6 +32,7 @@ def send_telegram_alert(msg):
 def parse_available_movies(html_content):
     soup = BeautifulSoup(html_content, 'html.parser')
     branch_data = {}
+    # Extract based on the exact DOM structure from the MHTML snapshot
     for block in soup.find_all('li', class_='bg-brand-surface-2'):
         header = block.find('header')
         if not header:
@@ -116,13 +117,13 @@ def main():
                 return
                 
             print(f"Page loaded cleanly. Title: {page.title()}")
-            page.wait_for_timeout(4000) 
             
-            # Use native state check for the main interface buttons rather than nested CSS selectors
+            # Wait explicitly for the calendar numbers to attach to the DOM
             try:
-                page.locator("button[aria-pressed]").first.wait_for(state="attached", timeout=15000)
+                page.wait_for_selector('.type-block-title', state="attached", timeout=30000)
+                print("Calendar rendered successfully.")
             except PlaywrightTimeout:
-                print("Calendar date buttons failed to render.")
+                print("Calendar date buttons failed to render. Next.js API fetch timed out.")
                 return
             
             for target_date in target_dates:
@@ -134,24 +135,26 @@ def main():
                     print(f"-> Invalid date format '{target_date}'. Must be 'DD Mon' (e.g., '24 Sep').")
                     continue
 
-                # Native text-filtering strategy ignores linebreaks and nested <span> tags completely
+                # Locate the button using strict text filtering
                 date_btn = page.locator('button').filter(has_text=day).filter(has_text=month).first
                 
-                if date_btn.count() > 0:
+                try:
+                    # Explicitly wait for this specific button to exist in the DOM
+                    date_btn.wait_for(state="attached", timeout=10000)
+                    
                     if date_btn.get_attribute('aria-pressed') != 'true':
                         print(f"-> Switching calendar to {target_date}...")
-                        # force=True overrides bounding-box errors caused by horizontal scrolling wrappers
                         date_btn.click(force=True)
-                        page.wait_for_timeout(3000)
+                        page.wait_for_timeout(4000) # Give the API time to fetch movies for this date
                     else:
                         print(f"-> {target_date} is already the active tab.")
-                else:
+                        
+                except PlaywrightTimeout:
                     print(f"-> Date '{target_date}' not found on the calendar yet.")
                     continue
 
                 try:
-                    # Using state="attached" prevents Playwright from falsely reporting hidden elements 
-                    page.wait_for_selector('li.bg-brand-surface-2', state="attached", timeout=8000)
+                    page.wait_for_selector('li.bg-brand-surface-2', state="attached", timeout=10000)
                     available_data = parse_available_movies(page.content())
                     
                     if not available_data:
