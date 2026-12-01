@@ -1,73 +1,23 @@
 {
   "watches": [
     {
-      "movie": "Spider-Man: Brand New Day",
-      "date": "25 Sep",
+      "movie": "The Hunger Games: Sunrise on the Reaping",
+      "date": "3 Dec",
       "venue_link_text": "SKS"
     },
     {
-      "movie": "The Odyssey",
-      "date": "25 Sep",
+      "movie": "Resident Evil",
+      "date": "3 Dec",
       "venue_link_text": "CPU"
     },
     {
       "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
+      "date": "3 Dec",
       "venue_link_text": "BSC"
     },
     {
       "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
-      "venue_link_text": "BMM"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "25 Sep",
-      "venue_link_text": "SNI"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
-      "venue_link_text": "BSC"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
-      "venue_link_text": "BMM"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers Endgame: Encore",
-      "date": "26 Sep",
+      "date": "4 Dec",
       "venue_link_text": "SNI"
     }
   ]
