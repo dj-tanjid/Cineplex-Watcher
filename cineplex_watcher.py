@@ -483,8 +483,8 @@ async def check_date_group(
 
     async with sem:
         page = await context.new_page()
-        await apply_stealth_to_page(page)
         try:
+            await apply_stealth_to_page(page)
             await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
             if "Just a moment" in await page.title():
                 log.info(f"[{date_str}] Cloudflare challenge in browser. Waiting...")
