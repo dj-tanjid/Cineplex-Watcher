@@ -6,7 +6,7 @@ Features:
   and all watched branches per date without full reloads).
 - Fast live-drop polling mode (re-checks every ~25s inside a single job)
   or normal single-check mode.
-- Cloudflare bypass via local Docker solver with browser fallback.
+- Cloudflare bypass via local Docker solver with Playwright Stealth fallback.
 - Full Telegram bot control:
   /mute (/off), /unmute (/on), /pause (/disable), /resume (/enable),
   /mode fast|normal, /add Movie | Branches | Dates, /remove, /clear,
@@ -22,6 +22,7 @@ import random
 import asyncio
 import logging
 import datetime
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -192,7 +193,6 @@ def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
 
     movie, branches_raw, dates_raw = parts
 
-    # Expand branches
     branches: list[str] = []
     for token in branches_raw.split(","):
         t = token.strip()
@@ -204,7 +204,7 @@ def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
             branches.extend(DHAKA_BRANCHES)
         else:
             branches.append(normalize_branch(t))
-    branches = list(dict.fromkeys(branches))  # preserve order, deduplicate
+    branches = list(dict.fromkeys(branches))
 
     invalid_branches = [b for b in branches if b not in ALL_BRANCHES]
     if not branches or invalid_branches:
@@ -213,7 +213,6 @@ def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
             f"Valid codes: {', '.join(ALL_BRANCHES)} (or ALL / DHAKA)"
         )
 
-    # Validate dates
     dates: list[str] = []
     for token in dates_raw.split(","):
         d_str = token.strip()
@@ -421,6 +420,23 @@ def format_pw_cookies(solver_data: dict, domain: str) -> list[dict]:
     return pw_cookies
 
 
+async def apply_stealth_to_context(context) -> None:
+    try:
+        from playwright_stealth import Stealth
+        await Stealth().apply_stealth_async(context)
+    except ImportError:
+        pass
+
+
+async def apply_stealth_to_page(page) -> None:
+    try:
+        from playwright_stealth import Stealth  # noqa: F401
+        return  # Already applied at context level (v2+)
+    except ImportError:
+        from playwright_stealth import stealth_async
+        await stealth_async(page)
+
+
 async def save_debug_async(page, label: str) -> None:
     os.makedirs(DEBUG_DIR, exist_ok=True)
     safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
@@ -440,22 +456,6 @@ async def dismiss_popups(page) -> None:
             await close_btn.click(timeout=1500)
     except Exception:
         pass
-
-async def apply_stealth_to_context(context) -> None:
-    try:
-        from playwright_stealth import Stealth
-        await Stealth().apply_stealth_async(context)
-    except ImportError:
-        pass
-
-
-async def apply_stealth_to_page(page) -> None:
-    try:
-        from playwright_stealth import Stealth  # noqa: F401
-        return  # Already applied at context level (v2+)
-    except ImportError:
-        from playwright_stealth import stealth_async
-        await stealth_async(page)
 
 
 async def check_date_group(
@@ -520,7 +520,6 @@ async def check_date_group(
                 except Exception:
                     pass
 
-                # Read visible text from main content if present, else body
                 main_el = page.locator("main")
                 target_el = main_el.first if await main_el.count() > 0 else page.locator("body")
                 visible_text = (await target_el.inner_text()).lower()
@@ -543,16 +542,6 @@ async def check_date_group(
 
 async def run_check_async() -> None:
     from playwright.async_api import async_playwright
-    browser = await p.chromium.launch(
-    headless=bool(solver_data),  # Headed under xvfb when falling back without solver
-    args=["--disable-blink-features=AutomationControlled"],
-      )
-  context = await browser.new_context(viewport=VIEWPORT, user_agent=user_agent)
-if solver_data:
-    pw_cookies = format_pw_cookies(solver_data, domain=".starcineplex.com")
-    if pw_cookies:
-      await context.add_cookies(pw_cookies)
-      await apply_stealth_to_context(context)
 
     config = load_config()
     if not is_enabled(config.get("status", config.get("enabled", True))):
@@ -575,7 +564,7 @@ if solver_data:
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=True,
+            headless=bool(solver_data),
             args=["--disable-blink-features=AutomationControlled"],
         )
         context = await browser.new_context(viewport=VIEWPORT, user_agent=user_agent)
@@ -584,16 +573,13 @@ if solver_data:
             if pw_cookies:
                 await context.add_cookies(pw_cookies)
 
-        stealth = Stealth()
-        if hasattr(stealth, "apply_stealth_async"):
-            await stealth.apply_stealth_async(context)
+        await apply_stealth_to_context(context)
 
         sem = asyncio.Semaphore(MAX_CONCURRENT_TABS)
         cycle_num = 0
 
         while True:
             cycle_num += 1
-            # In fast mode, check Telegram commands between cycles so /mute or /pause responds in ~25s
             if cycle_num > 1:
                 process_telegram_commands(config)
                 if not is_enabled(config.get("status", True)):
@@ -615,7 +601,10 @@ if solver_data:
             for w in active_watches:
                 by_date[w["date"]].append(w)
 
-            log.info(f"Cycle #{cycle_num}: checking {len(active_watches)} watch(es) across {len(by_date)} date(s) in parallel...")
+            log.info(
+                f"Cycle #{cycle_num}: checking {len(active_watches)} watch(es) "
+                f"across {len(by_date)} date(s) in parallel..."
+            )
             tasks = [
                 check_date_group(context, sem, date_str, w_list)
                 for date_str, w_list in by_date.items()
@@ -662,7 +651,10 @@ if solver_data:
             if poll_duration <= 0 or (elapsed + poll_interval) >= poll_duration:
                 break
 
-            log.info(f"Fast mode: sleeping {poll_interval}s before next poll ({int(poll_duration - elapsed)}s left)...")
+            log.info(
+                f"Fast mode: sleeping {poll_interval}s before next poll "
+                f"({int(poll_duration - elapsed)}s left)..."
+            )
             await asyncio.sleep(poll_interval)
 
         await browser.close()
