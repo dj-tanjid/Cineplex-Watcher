@@ -1,16 +1,17 @@
 """
-Star Cineplex GitHub Actions watcher for starcineplex.com/showtimes.
+Star Cineplex watcher for starcineplex.com/showtimes + /movies/<slug> fallback.
 
 Features:
-- Async multi-tab Playwright scraping (checks multiple dates in parallel,
-  and all watched branches per date without full reloads).
-- Fast live-drop polling mode (re-checks every ~25s inside a single job)
-  or normal single-check mode.
+- Async multi-tab Playwright scraping (checks multiple dates in parallel on
+  /showtimes, and automatically falls back to /movies/<slug> with the custom
+  date picker for advance pre-booking dates or Coming Soon titles).
+- Fast live-drop polling mode (re-checks every ~25s inside a single CI job),
+  normal single-check mode, or true 24/7 --continuous mode for local PC/VPS.
 - Cloudflare bypass via local Docker solver with Playwright Stealth fallback.
 - Full Telegram bot control:
   /mute (/off), /unmute (/on), /pause (/disable), /resume (/enable),
-  /mode fast|normal, /add Movie | Branches | Dates, /remove, /clear,
-  /list (/status), /help.
+  /mode fast|normal, /add Movie | Branches | Dates [| optional-slug],
+  /remove, /clear, /list (/status), /help.
 """
 
 import os
@@ -31,6 +32,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("cineplex-watcher")
 
 HOME_URL = "https://starcineplex.com/showtimes"
+MOVIES_URL = "https://starcineplex.com/movies"
 SOLVER_URL = os.getenv("CF_SOLVER_URL", "http://localhost:8000/cookies")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -76,6 +78,27 @@ VENUE_MAP = {
     "finlay square, chattogram": "FLS",
 }
 
+# Ordered substring matchers for full branch headings rendered on /movies/<slug>
+BRANCH_KEYWORDS = [
+    ("shimanto tower", "NRG"),
+    ("narayanganj", "NRG"),
+    ("shimanto shambhar", "SS"),
+    ("dhanmondi", "SS"),
+    ("bashundhara", "BSC"),
+    ("panthapath", "BSC"),
+    ("sks tower", "SKS"),
+    ("mohakhali", "SKS"),
+    ("sony square", "SNY"),
+    ("mirpur", "SNY"),
+    ("military museum", "BMM"),
+    ("bijoy shoroni", "BMM"),
+    ("bijoy sarani", "BMM"),
+    ("centrepoint", "CPU"),
+    ("uttara", "CPU"),
+    ("bali arcade", "BLI"),
+    ("finlay square", "FLS"),
+]
+
 
 def is_enabled(value, default: bool = True) -> bool:
     if isinstance(value, bool):
@@ -93,8 +116,28 @@ def is_enabled(value, default: bool = True) -> bool:
 
 def normalize_branch(raw: str) -> str:
     cleaned = raw.strip()
-    mapped = VENUE_MAP.get(cleaned.lower())
-    return mapped if mapped else cleaned.upper()
+    upper = cleaned.upper()
+    if upper in ALL_BRANCHES:
+        return upper
+    low = cleaned.lower()
+    mapped = VENUE_MAP.get(low)
+    if mapped:
+        return mapped
+    for kw, code in BRANCH_KEYWORDS:
+        if kw in low:
+            return code
+    return upper
+
+
+def slugify_movie(title: str) -> str:
+    s = title.strip().lower()
+    s = re.sub(r"['’]", "", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    return s.strip("-")
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
 
 def load_config() -> dict:
@@ -178,20 +221,21 @@ def format_status_text(config: dict) -> str:
 
 def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
     """
-    Syntax: /add Movie Name | BSC, SKS, SNY | 2026-12-18, 2026-12-19
+    Syntax: /add Movie Name | BSC, SKS, SNY | 2026-12-18, 2026-12-19 [| optional-slug]
     Branches can also be ALL or DHAKA.
     """
     parts = [p.strip() for p in arg_str.split("|")]
-    if len(parts) != 3 or not all(parts):
+    if len(parts) not in (3, 4) or not all(parts[:3]):
         return False, (
             "❌ Invalid format.\n"
-            "Use: /add <Movie> | <Branches> | <YYYY-MM-DD>\n"
+            "Use: /add <Movie> | <Branches> | <YYYY-MM-DD> [| <slug>]\n"
             "Example:\n"
-            "/add Avengers: Doomsday | BSC, SKS, SNY | 2026-12-18\n"
+            "/add Jumanji: Open World | BSC, SKS, SNY | 2026-12-24\n"
             "Tip: Use ALL or DHAKA for branches, or comma-separate multiple dates."
         )
 
-    movie, branches_raw, dates_raw = parts
+    movie, branches_raw, dates_raw = parts[:3]
+    explicit_slug = parts[3].strip("/") if len(parts) == 4 and parts[3] else ""
 
     branches: list[str] = []
     for token in branches_raw.split(","):
@@ -222,7 +266,7 @@ def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
             datetime.date.fromisoformat(d_str)
             dates.append(d_str)
         except ValueError:
-            return False, f"❌ Invalid date '{d_str}'. Use YYYY-MM-DD format (e.g. 2026-12-18)."
+            return False, f"❌ Invalid date '{d_str}'. Use YYYY-MM-DD format (e.g. 2026-12-24)."
     dates = list(dict.fromkeys(dates))
 
     watches = config.setdefault("watches", [])
@@ -237,13 +281,16 @@ def handle_add_command(config: dict, arg_str: str) -> tuple[bool, str]:
             key = (movie.lower(), br, d_str)
             if key in existing:
                 continue
-            watches.append({
+            entry = {
                 "status": "enabled",
                 "notifications": "enabled",
                 "movie": movie,
                 "venue_link_text": br,
                 "date": d_str,
-            })
+            }
+            if explicit_slug:
+                entry["slug"] = explicit_slug
+            watches.append(entry)
             existing.add(key)
             added += 1
 
@@ -353,7 +400,7 @@ def process_telegram_commands(config: dict) -> bool:
                 "/pause (/disable) — Stop watcher completely\n"
                 "/resume (/enable) — Restart watcher\n"
                 "/mode fast | normal — Toggle 25s live polling\n"
-                "/add Movie | BSC, SKS | 2026-12-18 — Add watches\n"
+                "/add Movie | BSC, SKS | 2026-12-24 — Add watches\n"
                 "  (Branches can be ALL, DHAKA, or codes)\n"
                 "/remove <num or name> — Remove watch(es)\n"
                 "/clear — Remove all watches"
@@ -449,9 +496,9 @@ async def save_debug_async(page, label: str) -> None:
     safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
     try:
         await page.screenshot(path=os.path.join(DEBUG_DIR, f"{safe_label}.png"), full_page=True)
-        html = await page.content()
+        html_str = await page.content()
         with open(os.path.join(DEBUG_DIR, f"{safe_label}.html"), "w", encoding="utf-8") as f:
-            f.write(html)
+            f.write(html_str)
     except Exception as e:
         log.warning(f"Could not save debug artifacts for {label}: {e}")
 
@@ -465,18 +512,289 @@ async def dismiss_popups(page) -> None:
         pass
 
 
+async def wait_past_cloudflare(page, label: str) -> None:
+    if "Just a moment" in await page.title():
+        log.info(f"[{label}] Cloudflare challenge in browser. Waiting...")
+        await page.wait_for_function("document.title !== 'Just a moment...'", timeout=45000)
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Movie Page Scraper (/movies/<slug> + custom <input type="date">)
+# ---------------------------------------------------------------------------
+
+async def discover_movie_url(page, movie_title: str) -> str | None:
+    """Scrapes /movies links to locate the actual slug if derived slug 404s."""
+    try:
+        await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=30000)
+        await wait_past_cloudflare(page, f"discover:{movie_title}")
+        await page.wait_for_timeout(1500)
+        links = await page.evaluate(
+            """() => Array.from(document.querySelectorAll('a[href*="/movies/"]'))
+                .map(a => ({ href: a.href, text: (a.textContent || '').trim() }))"""
+        )
+        target_norm = normalize_title(movie_title)
+        target_slug = slugify_movie(movie_title)
+        for item in links:
+            href = item["href"].split("#")[0].split("?")[0].rstrip("/")
+            if href.endswith("/movies"):
+                continue
+            text_norm = normalize_title(item["text"])
+            slug_part = href.rsplit("/", 1)[-1].lower()
+            if (
+                (text_norm and (target_norm in text_norm or text_norm in target_norm))
+                or (target_slug and (target_slug in slug_part or slug_part in target_slug))
+            ):
+                return href
+    except Exception as e:
+        log.warning(f"[movie-fallback] Could not discover slug for '{movie_title}': {e}")
+    return None
+
+
+async def select_date_on_movie_page(page, target_iso: str) -> bool:
+    """
+    Selects a date (YYYY-MM-DD) inside #showtimes on /movies/<slug>.
+    1. Clicks matching preset tab if visible ('10 Dec' .. '16 Dec').
+    2. Falls back to the hidden <input aria-label="Pick a custom date" type="date">.
+    """
+    dt = datetime.date.fromisoformat(target_iso)
+    tab_label = f"{dt.day} {dt.strftime('%b')}".lower()
+    tab_label_padded = dt.strftime("%d %b").lower()
+
+    tablist = page.locator('#showtimes [role="tablist"][aria-label="Select date"]')
+    await tablist.wait_for(state="visible", timeout=15000)
+
+    # 1. Try preset date buttons
+    tabs = tablist.locator('button[role="tab"]')
+    count = await tabs.count()
+    for i in range(count):
+        tab = tabs.nth(i)
+        text = " ".join((await tab.inner_text()).split()).lower()
+        if tab_label in text or tab_label_padded in text:
+            if await tab.get_attribute("aria-selected") != "true":
+                await tab.click(timeout=5000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=6000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(1000)
+            return True
+
+    # 2. Fallback to hidden native <input type="date">
+    custom_input = tablist.locator('input[aria-label="Pick a custom date"]')
+    if await custom_input.count() == 0:
+        log.info(f"[{target_iso}] Custom date picker not found on movie page.")
+        return False
+
+    min_date = await custom_input.get_attribute("min")
+    if min_date and target_iso < min_date:
+        log.info(f"[{target_iso}] Earlier than custom picker min={min_date}; skipping.")
+        return False
+
+    await custom_input.fill(target_iso, force=True)
+
+    custom_tab = tablist.locator('label[role="tab"]')
+    if await custom_tab.get_attribute("aria-selected") != "true":
+        await custom_input.evaluate(
+            """(el, val) => {
+                const setter = Object.getOwnPropertyDescriptor(
+                    window.HTMLInputElement.prototype, 'value'
+                ).set;
+                setter.call(el, val);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }""",
+            target_iso,
+        )
+
+    try:
+        await page.wait_for_load_state("networkidle", timeout=6000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1200)
+    return True
+
+
+async def parse_movie_page_showtimes(page) -> tuple[str, dict[str, list[str]]]:
+    """
+    Parses active showtime stubs from #showtimes on /movies/<slug>.
+    Returns (status, {branch_code: [showtime_label, ...]}).
+    """
+    section = page.locator("#showtimes")
+    section_text = await section.inner_text()
+
+    if "bookings open closer to release" in section_text.lower():
+        return "coming_soon", {}
+
+    active_stubs = section.locator('button.stub[role="listitem"]:not(.stub--closed)')
+    if await active_stubs.count() == 0:
+        return "no_shows", {}
+
+    raw_cards = await section.evaluate(
+        """(root) => {
+            const results = [];
+            const cards = root.querySelectorAll('div.rounded-xl');
+            for (const card of cards) {
+                const h3 = card.querySelector('h3');
+                const lists = card.querySelectorAll('[role="list"]');
+                if (!h3 || lists.length === 0) continue;
+
+                const branchName = h3.textContent.trim();
+                const shows = [];
+
+                for (const listEl of lists) {
+                    const row = listEl.closest('li');
+                    const hallName = row?.querySelector('span.font-semibold')?.textContent.trim() || '';
+                    for (const btn of listEl.querySelectorAll('button.stub[role="listitem"]')) {
+                        if (btn.classList.contains('stub--closed') || btn.disabled) continue;
+                        const time = btn.querySelector('.stub__time')?.textContent.trim() || '';
+                        const fmt = btn.querySelector('[data-testid="show-format-badge"]')
+                            ?.getAttribute('data-format') || '';
+                        if (!time) continue;
+                        const meta = [fmt, hallName].filter(Boolean).join(' - ');
+                        shows.push(meta ? `${time} (${meta})` : time);
+                    }
+                }
+                if (shows.length > 0) {
+                    results.push({ branch: branchName, shows });
+                }
+            }
+            return results;
+        }"""
+    )
+
+    by_branch: dict[str, list[str]] = defaultdict(list)
+    for card in raw_cards:
+        code = normalize_branch(card["branch"])
+        by_branch[code].extend(card["shows"])
+
+    return ("available" if by_branch else "no_shows"), dict(by_branch)
+
+
+async def check_movie_page_group(
+    context,
+    sem: asyncio.Semaphore,
+    movie_title: str,
+    explicit_slug: str,
+    watches_for_movie: list[dict],
+    slug_cache: dict[str, str],
+) -> list[tuple[dict, bool, list[str], str]]:
+    """
+    Opens one tab for /movies/<slug>, selects each watched date (via preset tab
+    or hidden <input type="date">), and matches bookable stubs per branch.
+    """
+    results: list[tuple[dict, bool, list[str], str]] = []
+    cache_key = movie_title.lower()
+
+    if explicit_slug:
+        movie_url = f"{MOVIES_URL}/{explicit_slug.strip('/')}"
+    elif cache_key in slug_cache:
+        movie_url = slug_cache[cache_key]
+    else:
+        movie_url = f"{MOVIES_URL}/{slugify_movie(movie_title)}"
+
+    async with sem:
+        page = await context.new_page()
+        try:
+            await apply_stealth_to_page(page)
+            resp = await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+            await wait_past_cloudflare(page, movie_title)
+            await page.wait_for_timeout(1200)
+            await dismiss_popups(page)
+
+            # Verify #showtimes exists; if 404 or missing, try discovering actual slug
+            page_ok = bool(resp and resp.status < 400)
+            if page_ok:
+                try:
+                    await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
+                except Exception:
+                    page_ok = False
+
+            if not page_ok and not explicit_slug:
+                log.info(f"[{movie_title}] Direct slug {movie_url} unavailable; searching /movies...")
+                discovered = await discover_movie_url(page, movie_title)
+                if discovered:
+                    movie_url = discovered
+                    slug_cache[cache_key] = movie_url
+                    await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+                    await wait_past_cloudflare(page, movie_title)
+                    await page.wait_for_timeout(1200)
+                    await dismiss_popups(page)
+                    try:
+                        await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
+                        page_ok = True
+                    except Exception:
+                        page_ok = False
+
+            if not page_ok:
+                log.info(f"[{movie_title}] Movie page not live yet.")
+                return [(w, False, [], movie_url) for w in watches_for_movie]
+
+            slug_cache[cache_key] = movie_url
+            booking_link = f"{movie_url}#showtimes"
+
+            # Fast Coming Soon exit before clicking dates
+            initial_text = await page.locator("#showtimes").inner_text()
+            if "bookings open closer to release" in initial_text.lower():
+                log.info(f"[{movie_title}] Coming Soon ('Bookings open closer to release').")
+                return [(w, False, [], booking_link) for w in watches_for_movie]
+
+            by_date: dict[str, list[dict]] = defaultdict(list)
+            for w in watches_for_movie:
+                by_date[w["date"]].append(w)
+
+            for date_str, date_watches in by_date.items():
+                selected = await select_date_on_movie_page(page, date_str)
+                if not selected:
+                    for w in date_watches:
+                        results.append((w, False, [], booking_link))
+                    continue
+
+                status, branch_shows = await parse_movie_page_showtimes(page)
+                if status != "available":
+                    log.info(f"[{movie_title} / {date_str}] movie-page unavailable ({status})")
+                    for w in date_watches:
+                        results.append((w, False, [], booking_link))
+                    continue
+
+                for w in date_watches:
+                    b_code = normalize_branch(w["venue_link_text"])
+                    shows = branch_shows.get(b_code, [])
+                    found = len(shows) > 0
+                    log.info(
+                        f"[{movie_title} / {date_str} / {b_code}] (movie-page) bookable={found}"
+                        + (f" ({', '.join(shows)})" if shows else "")
+                    )
+                    results.append((w, found, shows, booking_link))
+
+        except Exception as e:
+            log.error(f"[{movie_title}] Movie-page tab error: {e}")
+            await save_debug_async(page, f"movie_error_{slugify_movie(movie_title)}")
+            raise
+        finally:
+            await page.close()
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Primary Showtimes Scraper (/showtimes) with automatic movie-page fallback
+# ---------------------------------------------------------------------------
+
 async def check_date_group(
     context,
     sem: asyncio.Semaphore,
     date_str: str,
     watches_for_date: list[dict],
-) -> list[tuple[dict, bool, list[str]]]:
+    allow_movie_fallback: bool,
+) -> tuple[list[tuple[dict, bool, list[str], str]], list[dict]]:
     """
-    Opens one tab for a single date, selects that date once, and checks
-    every watched branch for that date without reloading the page.
-    Returns list of (watch, is_bookable, showtime_labels).
+    Opens one tab on /showtimes for a single date, selects that date once, and
+    checks every watched branch without reloading.
+    Returns (results, fallback_watches_for_movie_page).
     """
-    results: list[tuple[dict, bool, list[str]]] = []
+    results: list[tuple[dict, bool, list[str], str]] = []
+    fallback_watches: list[dict] = []
+
     d = datetime.date.fromisoformat(date_str)
     day = str(d.day)
     month_short = d.strftime("%b")
@@ -486,16 +804,14 @@ async def check_date_group(
         try:
             await apply_stealth_to_page(page)
             await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
-            if "Just a moment" in await page.title():
-                log.info(f"[{date_str}] Cloudflare challenge in browser. Waiting...")
-                await page.wait_for_function("document.title !== 'Just a moment...'", timeout=45000)
+            await wait_past_cloudflare(page, date_str)
             await page.wait_for_timeout(1500)
             await dismiss_popups(page)
 
-            # Wait for the schedule picker buttons to finish hydrating
+            # Wait for schedule picker buttons to finish hydrating
             await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
 
-            # 1. Select Date (matches separate <span>12</span> and <span>Dec</span> inside button.pick)
+            # 1. Select Date (separate <span>12</span> and <span>Dec</span> inside button.pick)
             date_btn = (
                 page.locator("button.pick")
                 .filter(has=page.locator("span", has_text=re.compile(rf"^0?{day}$")))
@@ -503,8 +819,17 @@ async def check_date_group(
                 .first
             )
 
+            if await date_btn.count() == 0:
+                log.info(
+                    f"[{date_str}] Date not on /showtimes yet -> "
+                    + ("falling back to /movies/<slug>." if allow_movie_fallback else "skipping.")
+                )
+                if allow_movie_fallback:
+                    return [], list(watches_for_date)
+                return [(w, False, [], HOME_URL) for w in watches_for_date], []
+
             try:
-                await date_btn.wait_for(state="visible", timeout=8000)
+                await date_btn.wait_for(state="visible", timeout=5000)
                 if await date_btn.get_attribute("aria-pressed") != "true":
                     await date_btn.scroll_into_view_if_needed()
                     await date_btn.click(timeout=5000)
@@ -515,10 +840,11 @@ async def check_date_group(
                         pass
                 log.info(f"[{date_str}] Selected date button ({day} {month_short}).")
             except Exception:
-                log.info(f"[{date_str}] Date not scheduled on page yet.")
-                return [(w, False, []) for w in watches_for_date]
+                log.info(f"[{date_str}] Could not select date on /showtimes.")
+                if allow_movie_fallback:
+                    return [], list(watches_for_date)
+                return [(w, False, [], HOME_URL) for w in watches_for_date], []
 
-            # Group watches by branch so we click each branch tab only once
             by_branch: dict[str, list[dict]] = defaultdict(list)
             for w in watches_for_date:
                 by_branch[normalize_branch(w["venue_link_text"])].append(w)
@@ -542,19 +868,24 @@ async def check_date_group(
                         except Exception:
                             pass
                 except Exception:
-                    log.info(f"[{date_str} / {branch_code}] Branch tab not available.")
-                    for w in branch_watches:
-                        results.append((w, False, []))
+                    log.info(f"[{date_str} / {branch_code}] Branch tab not available on /showtimes.")
+                    if allow_movie_fallback:
+                        fallback_watches.extend(branch_watches)
+                    else:
+                        for w in branch_watches:
+                            results.append((w, False, [], HOME_URL))
                     continue
 
-                # Scope strictly to this branch's schedule card
                 branch_card = page.locator("main section li").filter(
                     has=page.locator("header span", has_text=re.compile(rf"^{re.escape(branch_code)}$"))
                 )
                 if await branch_card.count() == 0:
-                    log.info(f"[{date_str} / {branch_code}] No showtimes card rendered for this branch.")
-                    for w in branch_watches:
-                        results.append((w, False, []))
+                    log.info(f"[{date_str} / {branch_code}] No showtimes card rendered.")
+                    if allow_movie_fallback:
+                        fallback_watches.extend(branch_watches)
+                    else:
+                        for w in branch_watches:
+                            results.append((w, False, [], HOME_URL))
                     continue
 
                 card = branch_card.first
@@ -563,8 +894,11 @@ async def check_date_group(
                         has=page.locator("h3", has_text=re.compile(re.escape(w["movie"]), re.IGNORECASE))
                     )
                     if await movie_row.count() == 0:
-                        log.info(f"[{w['movie']} / {date_str} / {branch_code}] bookable=False (not listed)")
-                        results.append((w, False, []))
+                        log.info(f"[{w['movie']} / {date_str} / {branch_code}] not listed on /showtimes")
+                        if allow_movie_fallback:
+                            fallback_watches.append(w)
+                        else:
+                            results.append((w, False, [], HOME_URL))
                         continue
 
                     open_chips = movie_row.first.locator(
@@ -582,7 +916,7 @@ async def check_date_group(
                         f"[{w['movie']} / {date_str} / {branch_code}] bookable={found}"
                         + (f" ({', '.join(showtimes)})" if showtimes else "")
                     )
-                    results.append((w, found, showtimes))
+                    results.append((w, found, showtimes, HOME_URL))
 
         except Exception as e:
             log.error(f"[{date_str}] Tab error: {e}")
@@ -591,14 +925,14 @@ async def check_date_group(
         finally:
             await page.close()
 
-    return results
+    return results, fallback_watches
 
 
-async def run_check_async() -> None:
+async def run_check_async(continuous: bool = False, force_headless: bool = False) -> None:
     from playwright.async_api import async_playwright
 
     config = load_config()
-    if not is_enabled(config.get("status", config.get("enabled", True))):
+    if not continuous and not is_enabled(config.get("status", config.get("enabled", True))):
         log.info("Watcher is disabled in config.json. Exiting.")
         return
 
@@ -608,6 +942,7 @@ async def run_check_async() -> None:
     use_cf_solver = is_enabled(config.get("use_cf_solver", True))
 
     notify_state = load_notify_state()
+    slug_cache: dict[str, str] = {}
     user_agent = random.choice(USER_AGENTS)
     solver_data = get_cloudflare_clearance(HOME_URL) if use_cf_solver else None
     if solver_data:
@@ -618,7 +953,7 @@ async def run_check_async() -> None:
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=bool(solver_data),
+            headless=(bool(solver_data) or force_headless),
             args=["--disable-blink-features=AutomationControlled"],
         )
         context = await browser.new_context(viewport=VIEWPORT, user_agent=user_agent)
@@ -632,50 +967,110 @@ async def run_check_async() -> None:
         sem = asyncio.Semaphore(MAX_CONCURRENT_TABS)
         cycle_num = 0
 
-        while True:
-            cycle_num += 1
-            if cycle_num > 1:
-                process_telegram_commands(config)
-                if not is_enabled(config.get("status", True)):
-                    log.info("Paused via Telegram mid-run. Stopping loop.")
+        try:
+            while True:
+                cycle_num += 1
+                if cycle_num > 1 or continuous:
+                    config = load_config()
+                    process_telegram_commands(config)
+                    poll_interval = max(15, int(config.get("fast_poll_interval_seconds", 25)))
+
+                    if not is_enabled(config.get("status", True)):
+                        if continuous:
+                            log.info("Paused via config/Telegram. Waiting...")
+                            await asyncio.sleep(10)
+                            continue
+                        log.info("Paused via Telegram mid-run. Stopping loop.")
+                        break
+
+                    if not continuous and config.get("mode", "normal").strip().lower() != "fast":
+                        log.info("Switched to normal mode via Telegram. Stopping loop.")
+                        break
+
+                active_watches = [
+                    w for w in config.get("watches", [])
+                    if is_enabled(w.get("status", w.get("enabled", True)))
+                ]
+                if not active_watches:
+                    if continuous:
+                        log.info("Watch list is empty. Waiting for /add...")
+                        await asyncio.sleep(15)
+                        continue
+                    log.info("No enabled watches remaining. Exiting.")
                     break
-                if config.get("mode", "normal").strip().lower() != "fast":
-                    log.info("Switched to normal mode via Telegram. Stopping loop.")
-                    break
 
-            active_watches = [
-                w for w in config.get("watches", [])
-                if is_enabled(w.get("status", w.get("enabled", True)))
-            ]
-            if not active_watches:
-                log.info("No enabled watches remaining. Exiting.")
-                break
+                allow_movie_fallback = is_enabled(config.get("movie_page_fallback", True))
 
-            by_date: dict[str, list[dict]] = defaultdict(list)
-            for w in active_watches:
-                by_date[w["date"]].append(w)
+                # Split watches explicitly pinned to movie page vs standard /showtimes
+                direct_movie_watches: list[dict] = []
+                showtimes_by_date: dict[str, list[dict]] = defaultdict(list)
+                for w in active_watches:
+                    if is_enabled(w.get("use_movie_page", False), default=False):
+                        direct_movie_watches.append(w)
+                    else:
+                        showtimes_by_date[w["date"]].append(w)
 
-            log.info(
-                f"Cycle #{cycle_num}: checking {len(active_watches)} watch(es) "
-                f"across {len(by_date)} date(s) in parallel..."
-            )
-            tasks = [
-                check_date_group(context, sem, date_str, w_list)
-                for date_str, w_list in by_date.items()
-            ]
-            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                log.info(
+                    f"Cycle #{cycle_num}: checking {len(active_watches)} watch(es) "
+                    f"({len(showtimes_by_date)} /showtimes date(s), "
+                    f"{len(direct_movie_watches)} direct movie-page watch(es))..."
+                )
 
-            global_notify = is_enabled(config.get("notifications", True))
-            interval_min = float(config.get("notify_interval_minutes", 10))
-            cooldown_sec = max(0.0, interval_min * 60.0 - 45.0)
-            now = time.time()
+                all_results: list[tuple[dict, bool, list[str], str]] = []
+                fallback_watches: list[dict] = list(direct_movie_watches)
 
-            for outcome in outcomes:
-                if isinstance(outcome, Exception):
-                    log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
-                    any_errors = True
-                    continue
-                for watch, available, showtimes in outcome:
+                # Phase 1: Parallel /showtimes date checks
+                if showtimes_by_date:
+                    date_tasks = [
+                        check_date_group(context, sem, date_str, w_list, allow_movie_fallback)
+                        for date_str, w_list in showtimes_by_date.items()
+                    ]
+                    date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
+                    for outcome in date_outcomes:
+                        if isinstance(outcome, Exception):
+                            log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
+                            any_errors = True
+                            continue
+                        res_list, fb_list = outcome
+                        all_results.extend(res_list)
+                        fallback_watches.extend(fb_list)
+
+                # Phase 2: Parallel /movies/<slug> checks (grouped by unique movie)
+                if fallback_watches:
+                    by_movie: dict[str, list[dict]] = defaultdict(list)
+                    for w in fallback_watches:
+                        by_movie[w["movie"]].append(w)
+
+                    log.info(
+                        f"Cycle #{cycle_num}: checking {len(fallback_watches)} watch(es) "
+                        f"via /movies/<slug> ({len(by_movie)} movie page(s))..."
+                    )
+                    movie_tasks = [
+                        check_movie_page_group(
+                            context,
+                            sem,
+                            movie_title,
+                            next((x.get("slug", "") for x in w_list if x.get("slug")), ""),
+                            w_list,
+                            slug_cache,
+                        )
+                        for movie_title, w_list in by_movie.items()
+                    ]
+                    movie_outcomes = await asyncio.gather(*movie_tasks, return_exceptions=True)
+                    for outcome in movie_outcomes:
+                        if isinstance(outcome, Exception):
+                            log.error(f"Movie-page check failed: {outcome!r}", exc_info=outcome)
+                            any_errors = True
+                            continue
+                        all_results.extend(outcome)
+
+                # Send Telegram alerts immediately for any bookable watch
+                global_notify = is_enabled(config.get("notifications", True))
+                interval_min = float(config.get("notify_interval_minutes", 10))
+                cooldown_sec = max(0.0, interval_min * 60.0 - 45.0)
+                now = time.time()
+
+                for watch, available, showtimes, booking_url in all_results:
                     if not available:
                         continue
                     branch_code = normalize_branch(watch["venue_link_text"])
@@ -695,28 +1090,35 @@ async def run_check_async() -> None:
                         f"🏢 Branch : {branch_code}\n"
                         f"{times_line}"
                         f"✅ Status : BOOKABLE NOW!\n"
-                        f"🔗 {HOME_URL}\n\n"
+                        f"🔗 {booking_url}\n\n"
                         f"Commands: /mute (stop alerts) • /pause (stop watcher)"
                     )
                     log.info(f"Sending Telegram alert for {watch['movie']} @ {branch_code}")
                     if send_telegram_message(msg):
                         notify_state[state_key] = now
 
-            save_notify_state(notify_state)
+                save_notify_state(notify_state)
 
-            elapsed = time.time() - start_time
-            if poll_duration <= 0 or (elapsed + poll_interval) >= poll_duration:
-                break
+                if continuous:
+                    # Responsive sleep: poll Telegram commands every 5s between scrapes
+                    sleep_until = time.time() + poll_interval
+                    log.info(f"Continuous mode: sleeping {poll_interval}s before next poll...")
+                    while time.time() < sleep_until:
+                        await asyncio.sleep(min(5, max(1, sleep_until - time.time())))
+                        process_telegram_commands(config)
+                else:
+                    elapsed = time.time() - start_time
+                    if poll_duration <= 0 or (elapsed + poll_interval) >= poll_duration:
+                        break
+                    log.info(
+                        f"Fast mode: sleeping {poll_interval}s before next poll "
+                        f"({int(poll_duration - elapsed)}s left)..."
+                    )
+                    await asyncio.sleep(poll_interval)
+        finally:
+            await browser.close()
 
-            log.info(
-                f"Fast mode: sleeping {poll_interval}s before next poll "
-                f"({int(poll_duration - elapsed)}s left)..."
-            )
-            await asyncio.sleep(poll_interval)
-
-        await browser.close()
-
-    if any_errors and mode != "fast":
+    if any_errors and mode != "fast" and not continuous:
         sys.exit(1)
 
 
@@ -724,4 +1126,9 @@ if __name__ == "__main__":
     if "--sync-commands" in sys.argv:
         sync_commands_cli()
     else:
-        asyncio.run(run_check_async())
+        asyncio.run(
+            run_check_async(
+                continuous="--continuous" in sys.argv,
+                force_headless="--headless" in sys.argv,
+            )
+        )
