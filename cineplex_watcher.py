@@ -470,16 +470,16 @@ async def check_date_group(
     sem: asyncio.Semaphore,
     date_str: str,
     watches_for_date: list[dict],
-) -> list[tuple[dict, bool]]:
+) -> list[tuple[dict, bool, list[str]]]:
     """
     Opens one tab for a single date, selects that date once, and checks
     every watched branch for that date without reloading the page.
+    Returns list of (watch, is_bookable, showtime_labels).
     """
-    results: list[tuple[dict, bool]] = []
+    results: list[tuple[dict, bool, list[str]]] = []
     d = datetime.date.fromisoformat(date_str)
     day = str(d.day)
-    month_short = d.strftime("%b").upper()
-    date_pattern = re.compile(rf"\b0?{day}\s+{month_short}\b", re.IGNORECASE | re.DOTALL)
+    month_short = d.strftime("%b")
 
     async with sem:
         page = await context.new_page()
@@ -492,16 +492,31 @@ async def check_date_group(
             await page.wait_for_timeout(1500)
             await dismiss_popups(page)
 
-            # 1. Select Date
+            # Wait for the schedule picker buttons to finish hydrating
+            await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+
+            # 1. Select Date (matches separate <span>12</span> and <span>Dec</span> inside button.pick)
+            date_btn = (
+                page.locator("button.pick")
+                .filter(has=page.locator("span", has_text=re.compile(rf"^0?{day}$")))
+                .filter(has=page.locator("span", has_text=re.compile(rf"^{month_short}$", re.IGNORECASE)))
+                .first
+            )
+
             try:
-                date_btn = page.get_by_text(date_pattern).first
-                await date_btn.wait_for(state="visible", timeout=12000)
-                await date_btn.scroll_into_view_if_needed()
-                await date_btn.click(timeout=5000)
-                await page.wait_for_timeout(1200)
+                await date_btn.wait_for(state="visible", timeout=8000)
+                if await date_btn.get_attribute("aria-pressed") != "true":
+                    await date_btn.scroll_into_view_if_needed()
+                    await date_btn.click(timeout=5000)
+                    await page.wait_for_timeout(1200)
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=6000)
+                    except Exception:
+                        pass
+                log.info(f"[{date_str}] Selected date button ({day} {month_short}).")
             except Exception:
                 log.info(f"[{date_str}] Date not scheduled on page yet.")
-                return [(w, False) for w in watches_for_date]
+                return [(w, False, []) for w in watches_for_date]
 
             # Group watches by branch so we click each branch tab only once
             by_branch: dict[str, list[dict]] = defaultdict(list)
@@ -510,32 +525,64 @@ async def check_date_group(
 
             # 2. Check each watched branch tab sequentially inside this date tab
             for branch_code, branch_watches in by_branch.items():
+                branch_btn = (
+                    page.locator("button.pick")
+                    .filter(has=page.locator(f"span:text-is('{branch_code}')"))
+                    .or_(page.locator(f"button.pick:text-is('{branch_code}')"))
+                    .first
+                )
                 try:
-                    branch_btn = page.get_by_text(branch_code, exact=True).first
                     await branch_btn.wait_for(state="visible", timeout=8000)
-                    await branch_btn.scroll_into_view_if_needed()
-                    await branch_btn.click(timeout=5000)
-                    await page.wait_for_timeout(1000)
+                    if await branch_btn.get_attribute("aria-pressed") != "true":
+                        await branch_btn.scroll_into_view_if_needed()
+                        await branch_btn.click(timeout=5000)
+                        await page.wait_for_timeout(1000)
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=5000)
+                        except Exception:
+                            pass
                 except Exception:
                     log.info(f"[{date_str} / {branch_code}] Branch tab not available.")
                     for w in branch_watches:
-                        results.append((w, False))
+                        results.append((w, False, []))
                     continue
 
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=6000)
-                except Exception:
-                    pass
+                # Scope strictly to this branch's schedule card
+                branch_card = page.locator("main section li").filter(
+                    has=page.locator("header span", has_text=re.compile(rf"^{re.escape(branch_code)}$"))
+                )
+                if await branch_card.count() == 0:
+                    log.info(f"[{date_str} / {branch_code}] No showtimes card rendered for this branch.")
+                    for w in branch_watches:
+                        results.append((w, False, []))
+                    continue
 
-                main_el = page.locator("main")
-                target_el = main_el.first if await main_el.count() > 0 else page.locator("body")
-                visible_text = (await target_el.inner_text()).lower()
-                has_showtimes = bool(re.search(r"\b\d{1,2}:\d{2}\s*(am|pm)\b", visible_text, re.IGNORECASE))
-
+                card = branch_card.first
                 for w in branch_watches:
-                    found = (w["movie"].lower() in visible_text) and has_showtimes
-                    log.info(f"[{w['movie']} / {date_str} / {branch_code}] bookable={found}")
-                    results.append((w, found))
+                    movie_row = card.locator("li").filter(
+                        has=page.locator("h3", has_text=re.compile(re.escape(w["movie"]), re.IGNORECASE))
+                    )
+                    if await movie_row.count() == 0:
+                        log.info(f"[{w['movie']} / {date_str} / {branch_code}] bookable=False (not listed)")
+                        results.append((w, False, []))
+                        continue
+
+                    open_chips = movie_row.first.locator(
+                        "a[data-testid='tenant-showtime-chip']:not(.stub--closed)"
+                    )
+                    chip_count = await open_chips.count()
+                    showtimes: list[str] = []
+                    for i in range(chip_count):
+                        label = await open_chips.nth(i).get_attribute("aria-label")
+                        if label:
+                            showtimes.append(label.strip())
+
+                    found = chip_count > 0
+                    log.info(
+                        f"[{w['movie']} / {date_str} / {branch_code}] bookable={found}"
+                        + (f" ({', '.join(showtimes)})" if showtimes else "")
+                    )
+                    results.append((w, found, showtimes))
 
         except Exception as e:
             log.error(f"[{date_str}] Tab error: {e}")
@@ -628,8 +675,7 @@ async def run_check_async() -> None:
                     log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
                     any_errors = True
                     continue
-
-                for watch, available in outcome:
+                for watch, available, showtimes in outcome:
                     if not available:
                         continue
                     branch_code = normalize_branch(watch["venue_link_text"])
@@ -642,10 +688,12 @@ async def run_check_async() -> None:
                     if (now - last_sent) < cooldown_sec:
                         continue
 
+                    times_line = f"🕒 Shows : {', '.join(showtimes)}\n" if showtimes else ""
                     msg = (
                         f"🎬 Movie : {watch['movie']}\n"
                         f"📅 Date : {watch['date']}\n"
                         f"🏢 Branch : {branch_code}\n"
+                        f"{times_line}"
                         f"✅ Status : BOOKABLE NOW!\n"
                         f"🔗 {HOME_URL}\n\n"
                         f"Commands: /mute (stop alerts) • /pause (stop watcher)"
