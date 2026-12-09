@@ -424,17 +424,24 @@ async def apply_stealth_to_context(context) -> None:
     try:
         from playwright_stealth import Stealth
         await Stealth().apply_stealth_async(context)
-    except ImportError:
-        pass
+    except Exception as e:
+        log.warning(f"Context stealth unavailable ({e}); applying basic webdriver mask.")
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
 
 
 async def apply_stealth_to_page(page) -> None:
     try:
         from playwright_stealth import Stealth  # noqa: F401
         return  # Already applied at context level (v2+)
-    except ImportError:
+    except Exception:
+        pass
+    try:
         from playwright_stealth import stealth_async
         await stealth_async(page)
+    except Exception as e:
+        log.warning(f"Page stealth skipped ({e}).")
 
 
 async def save_debug_async(page, label: str) -> None:
