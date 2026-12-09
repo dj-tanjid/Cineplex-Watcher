@@ -397,6 +397,11 @@ def get_cloudflare_clearance(url: str) -> dict | None:
                     data = json.loads(resp.read().decode("utf-8"))
                     log.info("Obtained Cloudflare clearance cookies.")
                     return data
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ConnectionRefusedError):
+                log.warning("CF solver not running on localhost:8000. Falling back to browser.")
+                return None
+            log.warning(f"Solver attempt {attempt + 1}/3 failed: {e}")
         except Exception as e:
             log.warning(f"Solver attempt {attempt + 1}/3 failed: {e}")
         time.sleep(4)
