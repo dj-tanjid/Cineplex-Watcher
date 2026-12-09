@@ -1,5 +1,5 @@
 playwright
-playwright-stealth<2.0.0
+playwright-stealth>=2.0.0
 beautifulsoup4
 requests
 curl_cffi>=0.16.3
