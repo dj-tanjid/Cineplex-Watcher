@@ -2,7 +2,7 @@
   "status": "enabled",
   "notifications": "enabled",
   "mode": "fast",
-  "notify_interval_minutes": 10,
+  "notify_interval_minutes": 2,
   "fast_poll_interval_seconds": 25,
   "fast_poll_duration_seconds": 510,
   "use_cf_solver": true,
