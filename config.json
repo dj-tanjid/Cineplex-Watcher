@@ -7,9 +7,7 @@
   "fast_poll_duration_seconds": 510,
   "use_cf_solver": true,
   "movie_page_fallback": true,
-
   "_branch_codes": "BSC, SS, SKS, SNY, BMM, BLI, CPU, NRG, FLS",
-
   "watches": [
     {
       "status": "enabled",
@@ -45,6 +43,146 @@
       "movie": "Spider-Man: Brand New Day",
       "venue_link_text": "CPU",
       "date": "2026-12-12"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-16"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-16"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-16"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-16"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-16"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-17"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-17"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-17"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-17"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-17"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-18"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-18"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-18"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-18"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-18"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-19"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-19"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-19"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-19"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-19"
     }
   ]
 }
