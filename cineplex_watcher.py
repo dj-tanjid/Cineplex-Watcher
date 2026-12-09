@@ -625,8 +625,10 @@ async def run_check_async() -> None:
 
             for outcome in outcomes:
                 if isinstance(outcome, Exception):
+                    log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
                     any_errors = True
                     continue
+
                 for watch, available in outcome:
                     if not available:
                         continue
