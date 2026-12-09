@@ -1,129 +1,49 @@
 {
+  "status": "enabled",
+  "notifications": "enabled",
+  "mode": "normal",
+  "notify_interval_minutes": 10,
+  "fast_poll_interval_seconds": 25,
+  "fast_poll_duration_seconds": 510,
+  "use_cf_solver": true,
+
+  "_branch_codes": "BSC, SS, SKS, SNY, BMM, BLI, CPU, NRG, FLS",
+
   "watches": [
     {
-      "movie": "Avengers: Doomsday",
-      "date": "16 Dec",
-      "venue_link_text": "SKS"
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Spider-Man: Brand New Day",
+      "venue_link_text": "BSC",
+      "date": "2026-12-12"
     },
     {
-      "movie": "Avengers: Doomsday",
-      "date": "16 Dec",
-      "venue_link_text": "CPU"
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers Endgame: Encore",
+      "venue_link_text": "SS",
+      "date": "2026-12-12"
     },
     {
-      "movie": "Avengers: Doomsday",
-      "date": "16 Dec",
-      "venue_link_text": "BSC"
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Clayface",
+      "venue_link_text": "SKS",
+      "date": "2026-12-12"
     },
     {
-      "movie": "Avengers: Doomsday",
-      "date": "16 Dec",
-      "venue_link_text": "SNY"
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "The Hunger Games: Sunrise on the Reaping",
+      "venue_link_text": "SNY",
+      "date": "2026-12-12"
     },
     {
-      "movie": "Avengers: Doomsday",
-      "date": "16 Dec",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "17 Dec",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "17 Dec",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "17 Dec",
-      "venue_link_text": "BSC"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "17 Dec",
-      "venue_link_text": "SNY"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "17 Dec",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "18 Dec",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "18 Dec",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "18 Dec",
-      "venue_link_text": "BSC"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "18 Dec",
-      "venue_link_text": "SNY"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "18 Dec",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "19 Dec",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "19 Dec",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "19 Dec",
-      "venue_link_text": "BSC"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "19 Dec",
-      "venue_link_text": "SNY"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "19 Dec",
-      "venue_link_text": "SS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "20 Dec",
-      "venue_link_text": "SKS"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "20 Dec",
-      "venue_link_text": "CPU"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "20 Dec",
-      "venue_link_text": "BSC"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "20 Dec",
-      "venue_link_text": "SNY"
-    },
-    {
-      "movie": "Avengers: Doomsday",
-      "date": "20 Dec",
-      "venue_link_text": "SS"
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Spider-Man: Brand New Day",
+      "venue_link_text": "CPU",
+      "date": "2026-12-12"
     }
   ]
 }
