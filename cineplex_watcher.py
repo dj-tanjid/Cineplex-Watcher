@@ -441,6 +441,22 @@ async def dismiss_popups(page) -> None:
     except Exception:
         pass
 
+async def apply_stealth_to_context(context) -> None:
+    try:
+        from playwright_stealth import Stealth
+        await Stealth().apply_stealth_async(context)
+    except ImportError:
+        pass
+
+
+async def apply_stealth_to_page(page) -> None:
+    try:
+        from playwright_stealth import Stealth  # noqa: F401
+        return  # Already applied at context level (v2+)
+    except ImportError:
+        from playwright_stealth import stealth_async
+        await stealth_async(page)
+
 
 async def check_date_group(
     context,
