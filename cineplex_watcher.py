@@ -543,7 +543,17 @@ async def check_date_group(
 
 async def run_check_async() -> None:
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
+    browser = await p.chromium.launch(
+    headless=bool(solver_data),  # Headed under xvfb when falling back without solver
+    args=["--disable-blink-features=AutomationControlled"],
+
+      )
+  context = await browser.new_context(viewport=VIEWPORT, user_agent=user_agent)
+if solver_data:
+    pw_cookies = format_pw_cookies(solver_data, domain=".starcineplex.com")
+    if pw_cookies:
+      await context.add_cookies(pw_cookies)
+      await apply_stealth_to_context(context)
 
     config = load_config()
     if not is_enabled(config.get("status", config.get("enabled", True))):
