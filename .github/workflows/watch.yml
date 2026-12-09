@@ -63,17 +63,32 @@ jobs:
       - name: Start Cloudflare API Solver
         if: steps.precheck.outputs.should_run == 'true'
         run: |
-          docker run -d -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
-          for i in $(seq 1 15); do
-            curl -sf http://localhost:8000/docs >/dev/null && break || sleep 1
+          PULLED=false
+          for attempt in 1 2 3; do
+            if docker pull ghcr.io/sarperavci/cloudflarebypassforscraping:latest; then
+              PULLED=true
+              break
+            fi
+            echo "Docker pull attempt $attempt failed, retrying in 5s..."
+            sleep 5
           done
+
+          if [ "$PULLED" = "true" ]; then
+            docker run -d -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
+            for i in $(seq 1 15); do
+              curl -sf http://localhost:8000/docs >/dev/null && break || sleep 1
+            done
+          else
+            echo "::warning::Could not pull Cloudflare solver from ghcr.io. Falling back to Playwright Stealth."
+          fi
 
       - name: Run availability check
         if: steps.precheck.outputs.should_run == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python cineplex_watcher.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
+
 
       - name: Save updated config.json (if changed via Telegram)
         if: always()
