@@ -11,6 +11,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   check:
@@ -40,6 +41,7 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Cache Playwright browsers
+        id: pw-cache
         if: steps.precheck.outputs.should_run == 'true'
         uses: actions/cache@v6
         with:
@@ -55,32 +57,42 @@ jobs:
           restore-keys: |
             notify-state-
 
-      - name: Install dependencies
+      - name: Install dependencies & start Cloudflare API Solver
         if: steps.precheck.outputs.should_run == 'true'
         run: |
-          pip install -r requirements.txt
-          playwright install --with-deps chromium
+          USE_CF=$(jq -r 'if .use_cf_solver == false or .use_cf_solver == "false" or .use_cf_solver == "disabled" then "false" else "true" end' config.json)
 
-      - name: Start Cloudflare API Solver
-        if: steps.precheck.outputs.should_run == 'true'
-        run: |
-          PULLED=false
-          for attempt in 1 2 3; do
-            if docker pull ghcr.io/sarperavci/cloudflarebypassforscraping:latest; then
-              PULLED=true
-              break
-            fi
-            echo "Docker pull attempt $attempt failed, retrying in 5s..."
-            sleep 5
-          done
+          # Pull Docker solver in parallel with pip/Playwright setup
+          if [ "$USE_CF" = "true" ]; then
+            (
+              for attempt in 1 2 3; do
+                if docker pull -q ghcr.io/sarperavci/cloudflarebypassforscraping:latest; then
+                  exit 0
+                fi
+                echo "Docker pull attempt $attempt failed, retrying in 5s..."
+                sleep 5
+              done
+              exit 1
+            ) &
+            DOCKER_PID=$!
+          fi
 
-          if [ "$PULLED" = "true" ]; then
-            docker run -d -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
-            for i in $(seq 1 15); do
-              curl -sf http://localhost:8000/docs >/dev/null && break || sleep 1
-            done
+          pip install -q -r requirements.txt
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install --with-deps chromium
           else
-            echo "::warning::Could not pull Cloudflare solver from ghcr.io. Falling back to Playwright Stealth."
+            playwright install-deps chromium
+          fi
+
+          if [ "$USE_CF" = "true" ]; then
+            if wait "$DOCKER_PID"; then
+              docker run -d -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
+              for i in $(seq 1 15); do
+                curl -sf http://localhost:8000/docs >/dev/null && break || sleep 1
+              done
+            else
+              echo "::warning::Could not pull Cloudflare solver from ghcr.io. Falling back to Playwright Stealth."
+            fi
           fi
 
       - name: Run availability check
@@ -110,3 +122,28 @@ jobs:
           path: debug/
           if-no-files-found: ignore
           retention-days: 3
+
+      - name: Clear older runs & stale caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Keep the 10 most recent completed runs for this workflow
+          gh run list \
+            --workflow="watch.yml" \
+            --status=completed \
+            -L 400 \
+            --json databaseId \
+            -q '.[].databaseId' \
+            | tail -n +11 \
+            | xargs -r -I{} gh api "repos/$GITHUB_REPOSITORY/actions/runs/{}" -X DELETE || :
+
+          # Keep only the 2 most recent notify-state-* caches
+          gh cache list \
+            --key "notify-state-" \
+            --sort created_at \
+            --order desc \
+            -L 100 \
+            --json id \
+            -q '.[2:][].id' \
+            | xargs -r -I{} gh cache delete {} || :
