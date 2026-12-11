@@ -40,13 +40,21 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
+      - name: Install Python dependencies
+        id: py-deps
+        if: steps.precheck.outputs.should_run == 'true'
+        run: |
+          pip install -q -r requirements.txt
+          PW_VER=$(python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))")
+          echo "pw_version=$PW_VER" >> "$GITHUB_OUTPUT"
+          echo "Installed Playwright version: $PW_VER"
+
       - name: Cache Playwright browsers
-        id: pw-cache
         if: steps.precheck.outputs.should_run == 'true'
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-browsers-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          key: playwright-browsers-${{ runner.os }}-${{ steps.py-deps.outputs.pw_version }}
 
       - name: Cache notification cooldown state
         if: steps.precheck.outputs.should_run == 'true'
@@ -57,12 +65,12 @@ jobs:
           restore-keys: |
             notify-state-
 
-      - name: Install dependencies & start Cloudflare API Solver
+      - name: Install Chromium & start Cloudflare API Solver
         if: steps.precheck.outputs.should_run == 'true'
         run: |
           USE_CF=$(jq -r 'if .use_cf_solver == false or .use_cf_solver == "false" or .use_cf_solver == "disabled" then "false" else "true" end' config.json)
 
-          # Pull Docker solver in parallel with pip/Playwright setup
+          # Pull Docker solver in parallel with Chromium setup
           if [ "$USE_CF" = "true" ]; then
             (
               for attempt in 1 2 3; do
@@ -77,12 +85,8 @@ jobs:
             DOCKER_PID=$!
           fi
 
-          pip install -q -r requirements.txt
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            playwright install --with-deps chromium
-          else
-            playwright install-deps chromium
-          fi
+          # Skips downloading binaries automatically if the exact cached revision is present
+          playwright install --with-deps chromium
 
           if [ "$USE_CF" = "true" ]; then
             if wait "$DOCKER_PID"; then
@@ -146,4 +150,14 @@ jobs:
             -L 100 \
             --json id \
             -q '.[2:][].id' \
+            | xargs -r -I{} gh cache delete {} || :
+
+          # Keep only the latest Playwright browser cache
+          gh cache list \
+            --key "playwright-browsers-" \
+            --sort created_at \
+            --order desc \
+            -L 100 \
+            --json id \
+            -q '.[1:][].id' \
             | xargs -r -I{} gh cache delete {} || :
