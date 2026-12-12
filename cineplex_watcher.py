@@ -3,7 +3,8 @@ Star Cineplex watcher for starcineplex.com/showtimes + /movies/<slug> fallback.
 
 Features:
 - Multi-proxy support (HTTP, HTTPS, SOCKS5, SOCKS4) via PROXY_URLS / PROXY_URL
-  env vars or config.json "proxies" list, with fast TCP pre-checks and instant
+  env vars or config.json "proxies" list, with parallel TCP pre-checks (~5s total
+  for the whole pool), _last_good_proxy memory in notify_state.json, and instant
   automatic failover when a proxy goes down or gets Cloudflare-blocked.
 - Single-tab /showtimes date probe (when watching multiple dates) with automatic
   fallback to /movies/<slug> using preset date tabs and custom <input type="date">.
@@ -180,7 +181,7 @@ def save_notify_state(state: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Proxy Helpers (Multi-Proxy Failover + TCP Reachability Probe)
+# Proxy Helpers (Parallel TCP Pre-Check + Last-Good-Proxy Memory + Failover)
 # ---------------------------------------------------------------------------
 
 def mask_proxy(proxy_url: str | None) -> str:
@@ -249,24 +250,80 @@ def parse_playwright_proxy(proxy_url: str | None) -> dict | None:
     return cfg
 
 
-async def is_proxy_reachable(proxy_url: str, timeout: float = PROXY_TCP_CHECK_TIMEOUT_SEC) -> bool:
-    """Fast async TCP handshake check to skip dead proxies immediately."""
+async def measure_proxy_tcp(
+    proxy_url: str,
+    timeout: float = PROXY_TCP_CHECK_TIMEOUT_SEC,
+) -> tuple[str, float | None]:
+    """Performs an async TCP handshake and returns (proxy_url, latency_ms | None)."""
     parsed = urllib.parse.urlsplit(proxy_url)
     host = parsed.hostname
     port = parsed.port or (1080 if parsed.scheme.startswith("socks") else 8080)
     if not host:
-        return False
+        return proxy_url, None
+
+    t0 = time.monotonic()
     try:
         _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        latency_ms = (time.monotonic() - t0) * 1000.0
         writer.close()
         try:
             await writer.wait_closed()
         except Exception:
             pass
-        return True
-    except Exception as e:
-        log.warning(f"Proxy unreachable ({mask_proxy(proxy_url)}): {e}")
-        return False
+        return proxy_url, latency_ms
+    except Exception:
+        return proxy_url, None
+
+
+async def probe_proxies_parallel(
+    proxy_list: list[str],
+    last_good_proxy: str | None = None,
+    timeout: float = PROXY_TCP_CHECK_TIMEOUT_SEC,
+) -> list[str]:
+    """
+    Tests all proxies in parallel via TCP handshake (~timeout seconds worst case).
+    Returns reachable proxies ordered with last_good_proxy first (if alive),
+    followed by remaining reachable proxies sorted fastest-first.
+    """
+    if not proxy_list:
+        return []
+
+    t0 = time.monotonic()
+    probe_results = await asyncio.gather(
+        *(measure_proxy_tcp(p, timeout=timeout) for p in proxy_list)
+    )
+    elapsed = time.monotonic() - t0
+
+    reachable: list[tuple[str, float]] = [
+        (p, ms) for p, ms in probe_results if ms is not None
+    ]
+    reachable.sort(key=lambda item: item[1])
+
+    ordered: list[str] = []
+    if last_good_proxy and any(p == last_good_proxy for p, _ in reachable):
+        ordered.append(last_good_proxy)
+        ordered.extend(p for p, _ in reachable if p != last_good_proxy)
+    else:
+        ordered = [p for p, _ in reachable]
+
+    latency_lookup = dict(reachable)
+    if ordered:
+        preview = ", ".join(
+            f"{mask_proxy(p)} ({int(latency_lookup[p])}ms)"
+            + (" [last-good]" if p == last_good_proxy else "")
+            for p in ordered[:8]
+        )
+        suffix = f" (+{len(ordered) - 8} more)" if len(ordered) > 8 else ""
+        log.info(
+            f"Parallel TCP probe: {len(ordered)}/{len(proxy_list)} reachable "
+            f"in {elapsed:.1f}s -> {preview}{suffix}"
+        )
+    else:
+        log.warning(
+            f"Parallel TCP probe: 0/{len(proxy_list)} proxies reachable in {elapsed:.1f}s."
+        )
+
+    return ordered
 
 
 def telegram_api(method: str, payload: dict | None = None, timeout: int = 15) -> dict | None:
@@ -305,13 +362,19 @@ def format_status_text(config: dict) -> str:
     n_state = "ENABLED" if is_enabled(config.get("notifications", "enabled")) else "DISABLED"
     mode = config.get("mode", "normal").upper()
     proxies = load_proxy_list(config)
+    notify_state = load_notify_state()
+    last_good = notify_state.get("_last_good_proxy")
+    proxy_line = f"Proxies configured: {len(proxies)}"
+    if last_good:
+        proxy_line += f" (last working: {mask_proxy(last_good)})"
+
     watches = config.get("watches", [])
     lines = [
         "📊 Cineplex Watcher Status",
         f"Checking: {w_state}",
         f"Notifications: {n_state} (every {config.get('notify_interval_minutes', 10)}m)",
         f"Mode: {mode}",
-        f"Proxies configured: {len(proxies)}",
+        proxy_line,
         f"\nWatched Items ({len(watches)}):",
     ]
     if not watches:
@@ -702,7 +765,7 @@ async def discover_movie_url(page, movie_title: str) -> str | None:
         resp = await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=45000)
         await wait_past_cloudflare(page, f"discover:{movie_title}")
         status = resp.status if resp else 0
-        if status >= 400:
+        if status == 0 or status >= 400:
             title = await page.title()
             log.warning(f"[movie-fallback] /movies returned HTTP {status} (title={title!r})")
             return None
@@ -884,8 +947,13 @@ async def check_movie_page_group(
             status_code = resp.status if resp else 0
             page_title = (await page.title()).strip()
 
-            # Hard block or server outage: do NOT misreport as "Movie page not live yet"
-            if status_code in (403, 429) or status_code >= 500 or "attention required" in page_title.lower():
+            # Empty response, hard WAF block, or server error -> fail so proxy fails over
+            if (
+                status_code == 0
+                or status_code in (403, 429)
+                or status_code >= 500
+                or "attention required" in page_title.lower()
+            ):
                 raise RuntimeError(
                     f"Blocked/error HTTP {status_code} on {movie_url} (title={page_title!r})"
                 )
@@ -912,7 +980,7 @@ async def check_movie_page_group(
                     await page.wait_for_timeout(1200)
                     await dismiss_popups(page)
                     s2 = resp2.status if resp2 else 0
-                    if s2 in (403, 429) or s2 >= 500:
+                    if s2 == 0 or s2 in (403, 429) or s2 >= 500:
                         raise RuntimeError(
                             f"Blocked/error HTTP {s2} on {movie_url} (title={(await page.title()).strip()!r})"
                         )
@@ -986,7 +1054,7 @@ async def get_available_showtimes_dates(context) -> set[tuple[str, str]]:
 
         status_code = resp.status if resp else 0
         page_title = (await page.title()).strip()
-        if status_code >= 400 or "attention required" in page_title.lower():
+        if status_code == 0 or status_code >= 400 or "attention required" in page_title.lower():
             raise RuntimeError(
                 f"HTTP {status_code} on {HOME_URL} (title={page_title!r}, url={page.url})"
             )
@@ -1049,7 +1117,7 @@ async def check_date_group(
 
             status_code = resp.status if resp else 0
             page_title = (await page.title()).strip()
-            if status_code >= 400 or "attention required" in page_title.lower():
+            if status_code == 0 or status_code >= 400 or "attention required" in page_title.lower():
                 raise RuntimeError(
                     f"HTTP {status_code} on {HOME_URL} (title={page_title!r}, url={page.url})"
                 )
@@ -1173,30 +1241,38 @@ async def check_date_group(
 
 async def select_next_context(
     browser,
-    proxy_list: list[str],
+    reachable_proxies: list[str],
+    has_configured_proxies: bool,
     start_index: int,
     failed_proxies: set[str],
     use_cf_solver: bool,
+    verify_tcp: bool = False,
 ) -> tuple[object | None, str | None, int]:
     """
-    Finds the next reachable proxy (not in failed_proxies) and builds a browser context.
-    Returns (context, proxy_url, next_index). If proxy_list is empty, creates a direct context.
+    Picks the next proxy from reachable_proxies (skipping failed_proxies) and builds
+    a Playwright context. When has_configured_proxies is False, builds a direct context.
     """
-    if not proxy_list:
+    if not has_configured_proxies:
         ctx = await build_browser_context(browser, None, use_cf_solver, solver_attempts=2)
         return ctx, None, 0
 
-    total = len(proxy_list)
+    total = len(reachable_proxies)
+    if total == 0:
+        return None, None, 0
+
     solver_attempts = 1 if total > 1 else 2
 
     for offset in range(total):
         idx = (start_index + offset) % total
-        candidate = proxy_list[idx]
+        candidate = reachable_proxies[idx]
         if candidate in failed_proxies:
             continue
-        if not await is_proxy_reachable(candidate):
-            failed_proxies.add(candidate)
-            continue
+        if verify_tcp:
+            _, ms = await measure_proxy_tcp(candidate, timeout=3.0)
+            if ms is None:
+                log.warning(f"Backup proxy dropped since initial probe: {mask_proxy(candidate)}")
+                failed_proxies.add(candidate)
+                continue
         ctx = await build_browser_context(browser, candidate, use_cf_solver, solver_attempts)
         return ctx, candidate, (idx + 1) % total
 
@@ -1217,17 +1293,19 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
     use_cf_solver = is_enabled(config.get("use_cf_solver", True))
     proxy_list = load_proxy_list(config)
 
+    notify_state = load_notify_state()
+    last_good_proxy = notify_state.get("_last_good_proxy")
+    if last_good_proxy and last_good_proxy not in proxy_list:
+        last_good_proxy = None
+
+    reachable_proxies: list[str] = []
     if proxy_list:
-        log.info(
-            f"Loaded {len(proxy_list)} proxy(ies) with failover: "
-            + ", ".join(mask_proxy(p) for p in proxy_list)
-        )
+        log.info(f"Probing {len(proxy_list)} configured proxy(ies) in parallel...")
+        reachable_proxies = await probe_proxies_parallel(proxy_list, last_good_proxy=last_good_proxy)
     else:
         log.info("No proxies configured. Running direct connection.")
 
-    notify_state = load_notify_state()
     slug_cache: dict[str, str] = {}
-
     start_time = time.time()
     any_errors = False
     successful_cycles = 0
@@ -1245,7 +1323,13 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
         )
 
         context, active_proxy, next_proxy_idx = await select_next_context(
-            browser, proxy_list, next_proxy_idx, failed_proxies, use_cf_solver
+            browser,
+            reachable_proxies,
+            has_configured_proxies=bool(proxy_list),
+            start_index=next_proxy_idx,
+            failed_proxies=failed_proxies,
+            use_cf_solver=use_cf_solver,
+            verify_tcp=False,
         )
 
         sem = asyncio.Semaphore(MAX_CONCURRENT_TABS)
@@ -1254,7 +1338,9 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
         try:
             if context is None:
                 any_errors = True
-                last_error_summary = f"All {len(proxy_list)} configured proxy(ies) were unreachable."
+                last_error_summary = (
+                    f"0/{len(proxy_list)} configured proxy(ies) were reachable during parallel TCP probe."
+                )
                 log.error(last_error_summary)
             else:
                 while True:
@@ -1400,21 +1486,35 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                                 f"Proxy {mask_proxy(active_proxy)} failed/blocked. Failing over to next proxy..."
                             )
                             failed_proxies.add(active_proxy)
+                            if notify_state.get("_last_good_proxy") == active_proxy:
+                                notify_state.pop("_last_good_proxy", None)
+                                save_notify_state(notify_state)
+
                             await context.close()
                             context = None
 
-                            # In continuous mode, reset failed set after trying every proxy
-                            if continuous and len(failed_proxies) >= len(proxy_list):
-                                log.warning("All proxies failed once; sleeping 30s before retrying pool...")
+                            # In continuous mode, re-probe the full pool after exhausting reachable proxies
+                            if continuous and len(failed_proxies) >= len(reachable_proxies):
+                                log.warning("All reachable proxies failed; sleeping 30s before re-probing pool...")
                                 failed_proxies.clear()
                                 await asyncio.sleep(30)
+                                config = load_config()
+                                proxy_list = load_proxy_list(config)
+                                reachable_proxies = await probe_proxies_parallel(proxy_list)
+                                next_proxy_idx = 0
 
                             context, active_proxy, next_proxy_idx = await select_next_context(
-                                browser, proxy_list, next_proxy_idx, failed_proxies, use_cf_solver
+                                browser,
+                                reachable_proxies,
+                                has_configured_proxies=bool(proxy_list),
+                                start_index=next_proxy_idx,
+                                failed_proxies=failed_proxies,
+                                use_cf_solver=use_cf_solver,
+                                verify_tcp=True,
                             )
                             if context is None:
                                 log.error(
-                                    f"All {len(proxy_list)} proxy(ies) failed or were unreachable. "
+                                    f"All {len(reachable_proxies)} reachable proxy(ies) failed or were blocked. "
                                     f"Last error: {last_error_summary}"
                                 )
                                 break
@@ -1424,6 +1524,9 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                         successful_cycles += 1
                         consecutive_failed_cycles = 0
                         failed_proxies.clear()
+                        if active_proxy and notify_state.get("_last_good_proxy") != active_proxy:
+                            notify_state["_last_good_proxy"] = active_proxy
+                            log.info(f"Saved last working proxy: {mask_proxy(active_proxy)}")
 
                     # Send Telegram alerts immediately for any bookable watch
                     global_notify = is_enabled(config.get("notifications", True))
