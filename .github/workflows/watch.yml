@@ -64,6 +64,7 @@ jobs:
           key: notify-state-${{ github.run_id }}
           restore-keys: |
             notify-state-
+          save-always: true
 
       - name: Install Chromium & start Cloudflare API Solver
         if: steps.precheck.outputs.should_run == 'true'
