@@ -2,17 +2,17 @@
 Star Cineplex watcher for starcineplex.com/showtimes + /movies/<slug> fallback.
 
 Features:
-- Single-tab /showtimes date probe (when watching multiple dates) to avoid
-  wasted parallel page loads on unscheduled dates, with automatic fallback to
-  /movies/<slug> using preset date tabs and the hidden custom date picker.
+- Multi-proxy support (HTTP, HTTPS, SOCKS5, SOCKS4) via PROXY_URLS / PROXY_URL
+  env vars or config.json "proxies" list, with fast TCP pre-checks and instant
+  automatic failover when a proxy goes down or gets Cloudflare-blocked.
+- Single-tab /showtimes date probe (when watching multiple dates) with automatic
+  fallback to /movies/<slug> using preset date tabs and custom <input type="date">.
 - Per-date Coming Soon handling so advance pre-booking drops on future dates
   are never skipped even if Today still says "Bookings open closer to release".
 - Blind-run detection: logs exact HTTP status/title on blocks/outages, fails CI
-  after 3 consecutive all-error cycles so debug artifacts upload, and sends a
-  throttled Telegram alert (every 30m) instead of failing silently.
-- Fast live-drop polling mode (re-checks every ~25s inside a single CI job),
-  normal single-check mode, or true 24/7 --continuous mode for local PC/VPS.
-- Cloudflare bypass via local Docker solver with Playwright Stealth fallback.
+  once all proxies (or 3 direct cycles) fail so debug artifacts upload, and
+  sends a throttled Telegram alert (every 30m).
+- Fast live-drop polling mode, normal mode, or true 24/7 --continuous mode.
 - Full Telegram bot control:
   /mute (/off), /unmute (/on), /pause (/disable), /resume (/enable),
   /mode fast|normal, /add Movie | Branches | Dates [| optional-slug],
@@ -52,6 +52,7 @@ VIEWPORT = {"width": 1920, "height": 1080}
 MAX_CONCURRENT_TABS = 4
 MAX_CONSECUTIVE_FAILED_CYCLES_CI = 3
 BLIND_ALERT_COOLDOWN_SEC = 1800  # 30 minutes
+PROXY_TCP_CHECK_TIMEOUT_SEC = 5.0
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -178,6 +179,96 @@ def save_notify_state(state: dict) -> None:
         json.dump(state, f, indent=2)
 
 
+# ---------------------------------------------------------------------------
+# Proxy Helpers (Multi-Proxy Failover + TCP Reachability Probe)
+# ---------------------------------------------------------------------------
+
+def mask_proxy(proxy_url: str | None) -> str:
+    if not proxy_url:
+        return "direct"
+    parsed = urllib.parse.urlsplit(proxy_url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    auth = "***@" if parsed.username else ""
+    return f"{parsed.scheme}://{auth}{host}{port}"
+
+
+def load_proxy_list(config: dict) -> list[str]:
+    """
+    Collects proxies from PROXY_URLS / PROXY_URL env vars (highest priority)
+    followed by config.json 'proxies' list. Deduplicates while preserving order.
+    """
+    raw_items: list[str] = []
+    for env_key in ("PROXY_URLS", "PROXY_URL"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            raw_items.extend(re.split(r"[\n,]+", val))
+
+    cfg_proxies = config.get("proxies", [])
+    if isinstance(cfg_proxies, str):
+        raw_items.extend(re.split(r"[\n,]+", cfg_proxies))
+    elif isinstance(cfg_proxies, list):
+        raw_items.extend(str(p) for p in cfg_proxies)
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        p = item.strip()
+        if not p:
+            continue
+        if "://" not in p:
+            p = f"http://{p}"
+        if p not in seen:
+            seen.add(p)
+            cleaned.append(p)
+    return cleaned
+
+
+def parse_playwright_proxy(proxy_url: str | None) -> dict | None:
+    if not proxy_url:
+        return None
+    parsed = urllib.parse.urlsplit(proxy_url)
+    if not parsed.scheme or not parsed.hostname:
+        log.warning(f"Malformed proxy URL ignored: {mask_proxy(proxy_url)}")
+        return None
+    scheme = parsed.scheme.lower()
+    server = f"{scheme}://{parsed.hostname}"
+    if parsed.port:
+        server += f":{parsed.port}"
+    cfg: dict[str, str] = {"server": server}
+    if parsed.username:
+        if scheme in ("socks4", "socks5"):
+            log.warning(
+                f"Chromium does not support authentication on {scheme}:// proxies ({mask_proxy(proxy_url)}); "
+                "use an http:// proxy endpoint if credentials are required."
+            )
+        else:
+            cfg["username"] = urllib.parse.unquote(parsed.username)
+            if parsed.password:
+                cfg["password"] = urllib.parse.unquote(parsed.password)
+    return cfg
+
+
+async def is_proxy_reachable(proxy_url: str, timeout: float = PROXY_TCP_CHECK_TIMEOUT_SEC) -> bool:
+    """Fast async TCP handshake check to skip dead proxies immediately."""
+    parsed = urllib.parse.urlsplit(proxy_url)
+    host = parsed.hostname
+    port = parsed.port or (1080 if parsed.scheme.startswith("socks") else 8080)
+    if not host:
+        return False
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        log.warning(f"Proxy unreachable ({mask_proxy(proxy_url)}): {e}")
+        return False
+
+
 def telegram_api(method: str, payload: dict | None = None, timeout: int = 15) -> dict | None:
     if not TELEGRAM_BOT_TOKEN:
         return None
@@ -213,12 +304,14 @@ def format_status_text(config: dict) -> str:
     w_state = "ENABLED" if is_enabled(config.get("status", "enabled")) else "DISABLED"
     n_state = "ENABLED" if is_enabled(config.get("notifications", "enabled")) else "DISABLED"
     mode = config.get("mode", "normal").upper()
+    proxies = load_proxy_list(config)
     watches = config.get("watches", [])
     lines = [
         "📊 Cineplex Watcher Status",
         f"Checking: {w_state}",
         f"Notifications: {n_state} (every {config.get('notify_interval_minutes', 10)}m)",
         f"Mode: {mode}",
+        f"Proxies configured: {len(proxies)}",
         f"\nWatched Items ({len(watches)}):",
     ]
     if not watches:
@@ -445,15 +538,23 @@ def sync_commands_cli() -> None:
     })
 
 
-def get_cloudflare_clearance(url: str) -> dict | None:
-    log.info(f"Requesting Cloudflare clearance from {SOLVER_URL}...")
-    query = urllib.parse.urlencode({"url": url})
-    for attempt in range(2):
+def get_cloudflare_clearance(
+    url: str,
+    proxy_url: str | None = None,
+    attempts: int = 2,
+) -> dict | None:
+    log.info(f"Requesting Cloudflare clearance from {SOLVER_URL} (via {mask_proxy(proxy_url)})...")
+    params: dict[str, str] = {"url": url}
+    if proxy_url:
+        params["proxy"] = proxy_url
+    query = urllib.parse.urlencode(params)
+
+    for attempt in range(attempts):
         try:
             with urllib.request.urlopen(f"{SOLVER_URL}?{query}", timeout=45) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
-                    log.info("Obtained Cloudflare clearance cookies.")
+                    log.info(f"Obtained Cloudflare clearance cookies (via {mask_proxy(proxy_url)}).")
                     return data
         except urllib.error.HTTPError as e:
             body = ""
@@ -461,15 +562,15 @@ def get_cloudflare_clearance(url: str) -> dict | None:
                 body = e.read().decode("utf-8", errors="ignore").strip()[:240]
             except Exception:
                 pass
-            log.warning(f"Solver attempt {attempt + 1}/2 failed: HTTP {e.code} {e.reason} | {body}")
+            log.warning(f"Solver attempt {attempt + 1}/{attempts} failed: HTTP {e.code} {e.reason} | {body}")
         except urllib.error.URLError as e:
             if isinstance(e.reason, ConnectionRefusedError):
                 log.warning("CF solver not running on localhost:8000. Falling back to browser.")
                 return None
-            log.warning(f"Solver attempt {attempt + 1}/2 failed: {e}")
+            log.warning(f"Solver attempt {attempt + 1}/{attempts} failed: {e}")
         except Exception as e:
-            log.warning(f"Solver attempt {attempt + 1}/2 failed: {e}")
-        if attempt == 0:
+            log.warning(f"Solver attempt {attempt + 1}/{attempts} failed: {e}")
+        if attempt + 1 < attempts:
             time.sleep(3)
     return None
 
@@ -511,6 +612,54 @@ async def apply_stealth_to_page(page) -> None:
         log.warning(f"Page stealth skipped ({e}).")
 
 
+async def build_browser_context(
+    browser,
+    proxy_url: str | None,
+    use_cf_solver: bool,
+    solver_attempts: int,
+):
+    """Creates a fresh Playwright context wired to proxy_url with optional CF clearance & asset blocking."""
+    user_agent = random.choice(USER_AGENTS)
+    solver_data = (
+        await asyncio.to_thread(get_cloudflare_clearance, HOME_URL, proxy_url, solver_attempts)
+        if use_cf_solver
+        else None
+    )
+    if solver_data:
+        user_agent = solver_data.get("user_agent", user_agent)
+
+    pw_proxy = parse_playwright_proxy(proxy_url)
+    ctx_kwargs: dict = {
+        "viewport": VIEWPORT,
+        "user_agent": user_agent,
+        "locale": "en-US",
+        "timezone_id": "Asia/Dhaka",
+    }
+    if pw_proxy:
+        ctx_kwargs["proxy"] = pw_proxy
+
+    context = await browser.new_context(**ctx_kwargs)
+
+    if solver_data:
+        pw_cookies = format_pw_cookies(solver_data, domain=".starcineplex.com")
+        if pw_cookies:
+            await context.add_cookies(pw_cookies)
+
+    await apply_stealth_to_context(context)
+
+    # Cut bandwidth & speed up slow proxies by skipping images/fonts/media
+    if pw_proxy:
+        await context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
+
+    log.info(f"Active browser context route: {mask_proxy(proxy_url)}")
+    return context
+
+
 async def save_debug_async(page, label: str) -> None:
     os.makedirs(DEBUG_DIR, exist_ok=True)
     safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
@@ -550,7 +699,7 @@ async def wait_past_cloudflare(page, label: str) -> None:
 async def discover_movie_url(page, movie_title: str) -> str | None:
     """Scrapes /movies links to locate the actual slug if derived slug 404s."""
     try:
-        resp = await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=30000)
+        resp = await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=45000)
         await wait_past_cloudflare(page, f"discover:{movie_title}")
         status = resp.status if resp else 0
         if status >= 400:
@@ -591,7 +740,7 @@ async def select_date_on_movie_page(page, target_iso: str) -> bool:
     tab_label_padded = dt.strftime("%d %b").lower()
 
     tablist = page.locator('#showtimes [role="tablist"][aria-label="Select date"]')
-    await tablist.wait_for(state="visible", timeout=15000)
+    await tablist.wait_for(state="visible", timeout=20000)
 
     # 1. Try preset date buttons
     tabs = tablist.locator('button[role="tab"]')
@@ -603,7 +752,7 @@ async def select_date_on_movie_page(page, target_iso: str) -> bool:
             if await tab.get_attribute("aria-selected") != "true":
                 await tab.click(timeout=5000)
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=6000)
+                    await page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
                     pass
                 await page.wait_for_timeout(1000)
@@ -637,7 +786,7 @@ async def select_date_on_movie_page(page, target_iso: str) -> bool:
         )
 
     try:
-        await page.wait_for_load_state("networkidle", timeout=6000)
+        await page.wait_for_load_state("networkidle", timeout=8000)
     except Exception:
         pass
     await page.wait_for_timeout(1200)
@@ -727,7 +876,7 @@ async def check_movie_page_group(
         page = await context.new_page()
         try:
             await apply_stealth_to_page(page)
-            resp = await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+            resp = await page.goto(movie_url, wait_until="domcontentloaded", timeout=45000)
             await wait_past_cloudflare(page, movie_title)
             await page.wait_for_timeout(1200)
             await dismiss_popups(page)
@@ -745,7 +894,7 @@ async def check_movie_page_group(
             page_ok = 200 <= status_code < 400
             if page_ok:
                 try:
-                    await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
+                    await page.locator("#showtimes").wait_for(state="visible", timeout=15000)
                 except Exception:
                     page_ok = False
 
@@ -758,7 +907,7 @@ async def check_movie_page_group(
                 if discovered:
                     movie_url = discovered
                     slug_cache[cache_key] = movie_url
-                    resp2 = await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+                    resp2 = await page.goto(movie_url, wait_until="domcontentloaded", timeout=45000)
                     await wait_past_cloudflare(page, movie_title)
                     await page.wait_for_timeout(1200)
                     await dismiss_popups(page)
@@ -768,7 +917,7 @@ async def check_movie_page_group(
                             f"Blocked/error HTTP {s2} on {movie_url} (title={(await page.title()).strip()!r})"
                         )
                     try:
-                        await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
+                        await page.locator("#showtimes").wait_for(state="visible", timeout=15000)
                         page_ok = True
                     except Exception:
                         page_ok = False
@@ -830,7 +979,7 @@ async def get_available_showtimes_dates(context) -> set[tuple[str, str]]:
     page = await context.new_page()
     try:
         await apply_stealth_to_page(page)
-        resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
+        resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
         await wait_past_cloudflare(page, "showtimes-probe")
         await page.wait_for_timeout(1200)
         await dismiss_popups(page)
@@ -843,7 +992,7 @@ async def get_available_showtimes_dates(context) -> set[tuple[str, str]]:
             )
 
         try:
-            await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+            await page.locator("button.pick").first.wait_for(state="visible", timeout=20000)
         except Exception as e:
             raise RuntimeError(
                 f"button.pick missing (HTTP {status_code}, title={page_title!r}, url={page.url}): {e}"
@@ -893,7 +1042,7 @@ async def check_date_group(
         page = await context.new_page()
         try:
             await apply_stealth_to_page(page)
-            resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
+            resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
             await wait_past_cloudflare(page, date_str)
             await page.wait_for_timeout(1500)
             await dismiss_popups(page)
@@ -905,10 +1054,8 @@ async def check_date_group(
                     f"HTTP {status_code} on {HOME_URL} (title={page_title!r}, url={page.url})"
                 )
 
-            # Wait for schedule picker buttons to finish hydrating
-            await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+            await page.locator("button.pick").first.wait_for(state="visible", timeout=20000)
 
-            # 1. Select Date (separate <span>12</span> and <span>Dec</span> inside button.pick)
             date_btn = (
                 page.locator("button.pick")
                 .filter(has=page.locator("span", has_text=re.compile(rf"^0?{day}$")))
@@ -932,7 +1079,7 @@ async def check_date_group(
                     await date_btn.click(timeout=5000)
                     await page.wait_for_timeout(1200)
                     try:
-                        await page.wait_for_load_state("networkidle", timeout=6000)
+                        await page.wait_for_load_state("networkidle", timeout=8000)
                     except Exception:
                         pass
                 log.info(f"[{date_str}] Selected date button ({day} {month_short}).")
@@ -946,7 +1093,6 @@ async def check_date_group(
             for w in watches_for_date:
                 by_branch[normalize_branch(w["venue_link_text"])].append(w)
 
-            # 2. Check each watched branch tab sequentially inside this date tab
             for branch_code, branch_watches in by_branch.items():
                 branch_btn = (
                     page.locator("button.pick")
@@ -961,7 +1107,7 @@ async def check_date_group(
                         await branch_btn.click(timeout=5000)
                         await page.wait_for_timeout(1000)
                         try:
-                            await page.wait_for_load_state("networkidle", timeout=5000)
+                            await page.wait_for_load_state("networkidle", timeout=8000)
                         except Exception:
                             pass
                 except Exception:
@@ -1025,6 +1171,38 @@ async def check_date_group(
     return results, fallback_watches
 
 
+async def select_next_context(
+    browser,
+    proxy_list: list[str],
+    start_index: int,
+    failed_proxies: set[str],
+    use_cf_solver: bool,
+) -> tuple[object | None, str | None, int]:
+    """
+    Finds the next reachable proxy (not in failed_proxies) and builds a browser context.
+    Returns (context, proxy_url, next_index). If proxy_list is empty, creates a direct context.
+    """
+    if not proxy_list:
+        ctx = await build_browser_context(browser, None, use_cf_solver, solver_attempts=2)
+        return ctx, None, 0
+
+    total = len(proxy_list)
+    solver_attempts = 1 if total > 1 else 2
+
+    for offset in range(total):
+        idx = (start_index + offset) % total
+        candidate = proxy_list[idx]
+        if candidate in failed_proxies:
+            continue
+        if not await is_proxy_reachable(candidate):
+            failed_proxies.add(candidate)
+            continue
+        ctx = await build_browser_context(browser, candidate, use_cf_solver, solver_attempts)
+        return ctx, candidate, (idx + 1) % total
+
+    return None, None, start_index
+
+
 async def run_check_async(continuous: bool = False, force_headless: bool = False) -> None:
     from playwright.async_api import async_playwright
 
@@ -1037,239 +1215,276 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
     poll_interval = max(15, int(config.get("fast_poll_interval_seconds", 25)))
     poll_duration = int(config.get("fast_poll_duration_seconds", 510)) if mode == "fast" else 0
     use_cf_solver = is_enabled(config.get("use_cf_solver", True))
+    proxy_list = load_proxy_list(config)
+
+    if proxy_list:
+        log.info(
+            f"Loaded {len(proxy_list)} proxy(ies) with failover: "
+            + ", ".join(mask_proxy(p) for p in proxy_list)
+        )
+    else:
+        log.info("No proxies configured. Running direct connection.")
 
     notify_state = load_notify_state()
     slug_cache: dict[str, str] = {}
-    user_agent = random.choice(USER_AGENTS)
-    solver_data = get_cloudflare_clearance(HOME_URL) if use_cf_solver else None
-    if solver_data:
-        user_agent = solver_data.get("user_agent", user_agent)
 
     start_time = time.time()
     any_errors = False
     successful_cycles = 0
     consecutive_failed_cycles = 0
     last_error_summary = ""
+    failed_proxies: set[str] = set()
+    next_proxy_idx = 0
 
     async with async_playwright() as p:
+        # Launch headed under xvfb-run in CI (allows swapping per-context proxies cleanly);
+        # pass --headless on local machines if you want no visible window.
         browser = await p.chromium.launch(
-            headless=(bool(solver_data) or force_headless),
+            headless=force_headless,
             args=["--disable-blink-features=AutomationControlled"],
         )
-        context = await browser.new_context(viewport=VIEWPORT, user_agent=user_agent)
-        if solver_data:
-            pw_cookies = format_pw_cookies(solver_data, domain=".starcineplex.com")
-            if pw_cookies:
-                await context.add_cookies(pw_cookies)
 
-        await apply_stealth_to_context(context)
+        context, active_proxy, next_proxy_idx = await select_next_context(
+            browser, proxy_list, next_proxy_idx, failed_proxies, use_cf_solver
+        )
 
         sem = asyncio.Semaphore(MAX_CONCURRENT_TABS)
         cycle_num = 0
 
         try:
-            while True:
-                cycle_num += 1
-                cycle_had_error = False
+            if context is None:
+                any_errors = True
+                last_error_summary = f"All {len(proxy_list)} configured proxy(ies) were unreachable."
+                log.error(last_error_summary)
+            else:
+                while True:
+                    cycle_num += 1
+                    cycle_had_error = False
 
-                if cycle_num > 1 or continuous:
-                    config = load_config()
-                    process_telegram_commands(config)
-                    poll_interval = max(15, int(config.get("fast_poll_interval_seconds", 25)))
+                    if cycle_num > 1 or continuous:
+                        config = load_config()
+                        process_telegram_commands(config)
+                        poll_interval = max(15, int(config.get("fast_poll_interval_seconds", 25)))
 
-                    if not is_enabled(config.get("status", True)):
+                        if not is_enabled(config.get("status", True)):
+                            if continuous:
+                                log.info("Paused via config/Telegram. Waiting...")
+                                await asyncio.sleep(10)
+                                continue
+                            log.info("Paused via Telegram mid-run. Stopping loop.")
+                            break
+
+                        if not continuous and config.get("mode", "normal").strip().lower() != "fast":
+                            log.info("Switched to normal mode via Telegram. Stopping loop.")
+                            break
+
+                    active_watches = [
+                        w for w in config.get("watches", [])
+                        if is_enabled(w.get("status", w.get("enabled", True)))
+                    ]
+                    if not active_watches:
                         if continuous:
-                            log.info("Paused via config/Telegram. Waiting...")
-                            await asyncio.sleep(10)
+                            log.info("Watch list is empty. Waiting for /add...")
+                            await asyncio.sleep(15)
                             continue
-                        log.info("Paused via Telegram mid-run. Stopping loop.")
+                        log.info("No enabled watches remaining. Exiting.")
                         break
 
-                    if not continuous and config.get("mode", "normal").strip().lower() != "fast":
-                        log.info("Switched to normal mode via Telegram. Stopping loop.")
-                        break
+                    allow_movie_fallback = is_enabled(config.get("movie_page_fallback", True))
 
-                active_watches = [
-                    w for w in config.get("watches", [])
-                    if is_enabled(w.get("status", w.get("enabled", True)))
-                ]
-                if not active_watches:
-                    if continuous:
-                        log.info("Watch list is empty. Waiting for /add...")
-                        await asyncio.sleep(15)
-                        continue
-                    log.info("No enabled watches remaining. Exiting.")
-                    break
+                    direct_movie_watches: list[dict] = []
+                    showtimes_by_date: dict[str, list[dict]] = defaultdict(list)
+                    for w in active_watches:
+                        if is_enabled(w.get("use_movie_page", False), default=False):
+                            direct_movie_watches.append(w)
+                        else:
+                            showtimes_by_date[w["date"]].append(w)
 
-                allow_movie_fallback = is_enabled(config.get("movie_page_fallback", True))
+                    log.info(
+                        f"Cycle #{cycle_num} ({mask_proxy(active_proxy)}): checking {len(active_watches)} watch(es) "
+                        f"({len(showtimes_by_date)} /showtimes date(s), "
+                        f"{len(direct_movie_watches)} direct movie-page watch(es))..."
+                    )
 
-                # Split watches explicitly pinned to movie page vs standard /showtimes
-                direct_movie_watches: list[dict] = []
-                showtimes_by_date: dict[str, list[dict]] = defaultdict(list)
-                for w in active_watches:
-                    if is_enabled(w.get("use_movie_page", False), default=False):
-                        direct_movie_watches.append(w)
-                    else:
-                        showtimes_by_date[w["date"]].append(w)
+                    all_results: list[tuple[dict, bool, list[str], str]] = []
+                    fallback_watches: list[dict] = list(direct_movie_watches)
 
-                log.info(
-                    f"Cycle #{cycle_num}: checking {len(active_watches)} watch(es) "
-                    f"({len(showtimes_by_date)} /showtimes date(s), "
-                    f"{len(direct_movie_watches)} direct movie-page watch(es))..."
-                )
+                    # Phase 1: Single-tab /showtimes probe (when >1 date) + parallel date checks
+                    if showtimes_by_date:
+                        dates_to_scrape = dict(showtimes_by_date)
+                        if len(dates_to_scrape) > 1:
+                            try:
+                                avail_dates = await get_available_showtimes_dates(context)
+                                filtered_dates: dict[str, list[dict]] = {}
+                                unscheduled: list[str] = []
 
-                all_results: list[tuple[dict, bool, list[str], str]] = []
-                fallback_watches: list[dict] = list(direct_movie_watches)
+                                for d_str, w_list in dates_to_scrape.items():
+                                    dt = datetime.date.fromisoformat(d_str)
+                                    key = (str(dt.day), dt.strftime("%b").lower())
+                                    if key in avail_dates:
+                                        filtered_dates[d_str] = w_list
+                                    else:
+                                        unscheduled.append(d_str)
+                                        if allow_movie_fallback:
+                                            fallback_watches.extend(w_list)
 
-                # Phase 1: Single-tab /showtimes probe (when >1 date) + parallel date checks
-                if showtimes_by_date:
-                    dates_to_scrape = dict(showtimes_by_date)
-                    if len(dates_to_scrape) > 1:
-                        try:
-                            avail_dates = await get_available_showtimes_dates(context)
-                            filtered_dates: dict[str, list[dict]] = {}
-                            unscheduled: list[str] = []
-
-                            for d_str, w_list in dates_to_scrape.items():
-                                dt = datetime.date.fromisoformat(d_str)
-                                key = (str(dt.day), dt.strftime("%b").lower())
-                                if key in avail_dates:
-                                    filtered_dates[d_str] = w_list
-                                else:
-                                    unscheduled.append(d_str)
-                                    if allow_movie_fallback:
-                                        fallback_watches.extend(w_list)
-
-                            if unscheduled:
-                                action = "routing to /movies/<slug>" if allow_movie_fallback else "skipping"
-                                log.info(
-                                    f"Probe: {', '.join(sorted(unscheduled))} not on /showtimes yet -> {action}."
-                                )
-                            dates_to_scrape = filtered_dates
-                        except Exception as e:
-                            log.error(f"Showtimes date probe failed: {e}")
-                            any_errors = True
-                            cycle_had_error = True
-                            last_error_summary = str(e)
-                            if allow_movie_fallback:
-                                for w_list in dates_to_scrape.values():
-                                    fallback_watches.extend(w_list)
-                            dates_to_scrape = {}
-
-                    if dates_to_scrape:
-                        date_tasks = [
-                            check_date_group(context, sem, date_str, w_list, allow_movie_fallback)
-                            for date_str, w_list in dates_to_scrape.items()
-                        ]
-                        date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
-                        for outcome in date_outcomes:
-                            if isinstance(outcome, Exception):
-                                log.error(f"Date check task failed: {outcome}")
+                                if unscheduled:
+                                    action = "routing to /movies/<slug>" if allow_movie_fallback else "skipping"
+                                    log.info(
+                                        f"Probe: {', '.join(sorted(unscheduled))} not on /showtimes yet -> {action}."
+                                    )
+                                dates_to_scrape = filtered_dates
+                            except Exception as e:
+                                log.error(f"Showtimes date probe failed: {e}")
                                 any_errors = True
                                 cycle_had_error = True
-                                last_error_summary = str(outcome)
-                                continue
-                            res_list, fb_list = outcome
-                            all_results.extend(res_list)
-                            fallback_watches.extend(fb_list)
+                                last_error_summary = f"[{mask_proxy(active_proxy)}] {e}"
+                                if allow_movie_fallback:
+                                    for w_list in dates_to_scrape.values():
+                                        fallback_watches.extend(w_list)
+                                dates_to_scrape = {}
 
-                # Phase 2: Parallel /movies/<slug> checks (grouped by unique movie)
-                if fallback_watches:
-                    by_movie: dict[str, list[dict]] = defaultdict(list)
-                    for w in fallback_watches:
-                        by_movie[w["movie"]].append(w)
+                        if dates_to_scrape:
+                            date_tasks = [
+                                check_date_group(context, sem, date_str, w_list, allow_movie_fallback)
+                                for date_str, w_list in dates_to_scrape.items()
+                            ]
+                            date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
+                            for outcome in date_outcomes:
+                                if isinstance(outcome, Exception):
+                                    log.error(f"Date check task failed: {outcome}")
+                                    any_errors = True
+                                    cycle_had_error = True
+                                    last_error_summary = f"[{mask_proxy(active_proxy)}] {outcome}"
+                                    continue
+                                res_list, fb_list = outcome
+                                all_results.extend(res_list)
+                                fallback_watches.extend(fb_list)
 
-                    log.info(
-                        f"Cycle #{cycle_num}: checking {len(fallback_watches)} watch(es) "
-                        f"via /movies/<slug> ({len(by_movie)} movie page(s))..."
-                    )
-                    movie_tasks = [
-                        check_movie_page_group(
-                            context,
-                            sem,
-                            movie_title,
-                            next((x.get("slug", "") for x in w_list if x.get("slug")), ""),
-                            w_list,
-                            slug_cache,
+                    # Phase 2: Parallel /movies/<slug> checks (skip if Phase 1 already hit a proxy/WAF error)
+                    if fallback_watches and not (cycle_had_error and not all_results and proxy_list):
+                        by_movie: dict[str, list[dict]] = defaultdict(list)
+                        for w in fallback_watches:
+                            by_movie[w["movie"]].append(w)
+
+                        log.info(
+                            f"Cycle #{cycle_num}: checking {len(fallback_watches)} watch(es) "
+                            f"via /movies/<slug> ({len(by_movie)} movie page(s))..."
                         )
-                        for movie_title, w_list in by_movie.items()
-                    ]
-                    movie_outcomes = await asyncio.gather(*movie_tasks, return_exceptions=True)
-                    for outcome in movie_outcomes:
-                        if isinstance(outcome, Exception):
-                            log.error(f"Movie-page check failed: {outcome}")
-                            any_errors = True
-                            cycle_had_error = True
-                            last_error_summary = str(outcome)
+                        movie_tasks = [
+                            check_movie_page_group(
+                                context,
+                                sem,
+                                movie_title,
+                                next((x.get("slug", "") for x in w_list if x.get("slug")), ""),
+                                w_list,
+                                slug_cache,
+                            )
+                            for movie_title, w_list in by_movie.items()
+                        ]
+                        movie_outcomes = await asyncio.gather(*movie_tasks, return_exceptions=True)
+                        for outcome in movie_outcomes:
+                            if isinstance(outcome, Exception):
+                                log.error(f"Movie-page check failed: {outcome}")
+                                any_errors = True
+                                cycle_had_error = True
+                                last_error_summary = f"[{mask_proxy(active_proxy)}] {outcome}"
+                                continue
+                            all_results.extend(outcome)
+
+                    # Handle proxy failover vs normal success
+                    if cycle_had_error and not all_results:
+                        consecutive_failed_cycles += 1
+                        if proxy_list and active_proxy:
+                            log.warning(
+                                f"Proxy {mask_proxy(active_proxy)} failed/blocked. Failing over to next proxy..."
+                            )
+                            failed_proxies.add(active_proxy)
+                            await context.close()
+                            context = None
+
+                            # In continuous mode, reset failed set after trying every proxy
+                            if continuous and len(failed_proxies) >= len(proxy_list):
+                                log.warning("All proxies failed once; sleeping 30s before retrying pool...")
+                                failed_proxies.clear()
+                                await asyncio.sleep(30)
+
+                            context, active_proxy, next_proxy_idx = await select_next_context(
+                                browser, proxy_list, next_proxy_idx, failed_proxies, use_cf_solver
+                            )
+                            if context is None:
+                                log.error(
+                                    f"All {len(proxy_list)} proxy(ies) failed or were unreachable. "
+                                    f"Last error: {last_error_summary}"
+                                )
+                                break
+                            # Immediately test the newly selected proxy without waiting poll_interval
                             continue
-                        all_results.extend(outcome)
+                    else:
+                        successful_cycles += 1
+                        consecutive_failed_cycles = 0
+                        failed_proxies.clear()
 
-                if cycle_had_error and not all_results:
-                    consecutive_failed_cycles += 1
-                else:
-                    successful_cycles += 1
-                    consecutive_failed_cycles = 0
+                    # Send Telegram alerts immediately for any bookable watch
+                    global_notify = is_enabled(config.get("notifications", True))
+                    interval_min = float(config.get("notify_interval_minutes", 10))
+                    cooldown_sec = max(0.0, interval_min * 60.0 - 45.0)
+                    now = time.time()
 
-                # Send Telegram alerts immediately for any bookable watch
-                global_notify = is_enabled(config.get("notifications", True))
-                interval_min = float(config.get("notify_interval_minutes", 10))
-                cooldown_sec = max(0.0, interval_min * 60.0 - 45.0)
-                now = time.time()
+                    for watch, available, showtimes, booking_url in all_results:
+                        if not available:
+                            continue
+                        branch_code = normalize_branch(watch["venue_link_text"])
+                        if not (global_notify and is_enabled(watch.get("notifications", True))):
+                            log.info(f"[{watch['movie']} / {branch_code}] Bookable, but notifications are muted.")
+                            continue
 
-                for watch, available, showtimes, booking_url in all_results:
-                    if not available:
-                        continue
-                    branch_code = normalize_branch(watch["venue_link_text"])
-                    if not (global_notify and is_enabled(watch.get("notifications", True))):
-                        log.info(f"[{watch['movie']} / {branch_code}] Bookable, but notifications are muted.")
-                        continue
+                        state_key = f"{watch['movie']}|{branch_code}|{watch['date']}"
+                        last_sent = float(notify_state.get(state_key, 0))
+                        if (now - last_sent) < cooldown_sec:
+                            continue
 
-                    state_key = f"{watch['movie']}|{branch_code}|{watch['date']}"
-                    last_sent = float(notify_state.get(state_key, 0))
-                    if (now - last_sent) < cooldown_sec:
-                        continue
+                        times_line = f"🕒 Shows : {', '.join(showtimes)}\n" if showtimes else ""
+                        msg = (
+                            f"🎬 Movie : {watch['movie']}\n"
+                            f"📅 Date : {watch['date']}\n"
+                            f"🏢 Branch : {branch_code}\n"
+                            f"{times_line}"
+                            f"✅ Status : BOOKABLE NOW!\n"
+                            f"🔗 {booking_url}\n\n"
+                            f"Commands: /mute (stop alerts) • /pause (stop watcher)"
+                        )
+                        log.info(f"Sending Telegram alert for {watch['movie']} @ {branch_code}")
+                        if send_telegram_message(msg):
+                            notify_state[state_key] = now
 
-                    times_line = f"🕒 Shows : {', '.join(showtimes)}\n" if showtimes else ""
-                    msg = (
-                        f"🎬 Movie : {watch['movie']}\n"
-                        f"📅 Date : {watch['date']}\n"
-                        f"🏢 Branch : {branch_code}\n"
-                        f"{times_line}"
-                        f"✅ Status : BOOKABLE NOW!\n"
-                        f"🔗 {booking_url}\n\n"
-                        f"Commands: /mute (stop alerts) • /pause (stop watcher)"
-                    )
-                    log.info(f"Sending Telegram alert for {watch['movie']} @ {branch_code}")
-                    if send_telegram_message(msg):
-                        notify_state[state_key] = now
+                    save_notify_state(notify_state)
 
-                save_notify_state(notify_state)
-
-                # Fail fast in CI if Star Cineplex / Cloudflare is blocking every attempt
-                if not continuous and consecutive_failed_cycles >= MAX_CONSECUTIVE_FAILED_CYCLES_CI:
-                    log.error(
-                        f"Stopping early after {consecutive_failed_cycles} consecutive failed cycles. "
-                        f"Last error: {last_error_summary}"
-                    )
-                    break
-
-                if continuous:
-                    # Responsive sleep: poll Telegram commands every 5s between scrapes
-                    sleep_until = time.time() + poll_interval
-                    log.info(f"Continuous mode: sleeping {poll_interval}s before next poll...")
-                    while time.time() < sleep_until:
-                        await asyncio.sleep(min(5, max(1, sleep_until - time.time())))
-                        process_telegram_commands(config)
-                else:
-                    elapsed = time.time() - start_time
-                    if poll_duration <= 0 or (elapsed + poll_interval) >= poll_duration:
+                    if not continuous and not proxy_list and consecutive_failed_cycles >= MAX_CONSECUTIVE_FAILED_CYCLES_CI:
+                        log.error(
+                            f"Stopping early after {consecutive_failed_cycles} consecutive failed cycles. "
+                            f"Last error: {last_error_summary}"
+                        )
                         break
-                    log.info(
-                        f"Fast mode: sleeping {poll_interval}s before next poll "
-                        f"({int(poll_duration - elapsed)}s left)..."
-                    )
-                    await asyncio.sleep(poll_interval)
+
+                    if continuous:
+                        sleep_until = time.time() + poll_interval
+                        log.info(f"Continuous mode: sleeping {poll_interval}s before next poll...")
+                        while time.time() < sleep_until:
+                            await asyncio.sleep(min(5, max(1, sleep_until - time.time())))
+                            process_telegram_commands(config)
+                    else:
+                        elapsed = time.time() - start_time
+                        if poll_duration <= 0 or (elapsed + poll_interval) >= poll_duration:
+                            break
+                        log.info(
+                            f"Fast mode: sleeping {poll_interval}s before next poll "
+                            f"({int(poll_duration - elapsed)}s left)..."
+                        )
+                        await asyncio.sleep(poll_interval)
         finally:
+            if context is not None:
+                await context.close()
             await browser.close()
 
     # Alert & fail the job if the entire run was blind (0 successful cycles)
