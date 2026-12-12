@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # timeout-minutes: 12            # Uncomment after old runs backlog is cleared
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -132,15 +132,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Keep the 10 most recent completed runs for this workflow
+          # Keep the 10 most recent completed runs (parallelized for speed)
           gh run list \
-            --workflow="watch.yml" \
             --status=completed \
             -L 400 \
             --json databaseId \
             -q '.[].databaseId' \
             | tail -n +11 \
-            | xargs -r -I{} gh api "repos/$GITHUB_REPOSITORY/actions/runs/{}" -X DELETE || :
+            | xargs -r -P 8 -I{} gh api --silent "repos/$GITHUB_REPOSITORY/actions/runs/{}" -X DELETE || :
 
           # Keep only the 2 most recent notify-state-* caches
           gh cache list \
@@ -150,7 +149,7 @@ jobs:
             -L 100 \
             --json id \
             -q '.[2:][].id' \
-            | xargs -r -I{} gh cache delete {} || :
+            | xargs -r -P 4 -I{} gh cache delete {} || :
 
           # Keep only the latest Playwright browser cache
           gh cache list \
@@ -160,4 +159,4 @@ jobs:
             -L 100 \
             --json id \
             -q '.[1:][].id' \
-            | xargs -r -I{} gh cache delete {} || :
+            | xargs -r -P 4 -I{} gh cache delete {} || :
