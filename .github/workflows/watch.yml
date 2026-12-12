@@ -56,15 +56,14 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-browsers-${{ runner.os }}-${{ steps.py-deps.outputs.pw_version }}
 
-      - name: Cache notification cooldown state
+      - name: Restore notification cooldown state
         if: steps.precheck.outputs.should_run == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: notify_state.json
           key: notify-state-${{ github.run_id }}
           restore-keys: |
             notify-state-
-          save-always: true
 
       - name: Install Chromium & start Cloudflare API Solver
         if: steps.precheck.outputs.should_run == 'true'
@@ -108,7 +107,14 @@ jobs:
           PROXY_URL: ${{ secrets.PROXY_URL }}
           PROXY_URLS: ${{ secrets.PROXY_URLS }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
-
+        
+      - name: Save notification cooldown state
+        if: always() && steps.precheck.outputs.should_run == 'true' && hashFiles('notify_state.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: notify_state.json
+          key: notify-state-${{ github.run_id }}
+          
       - name: Print Cloudflare solver logs on failure
         if: failure()
         run: docker logs --tail 50 cf-solver || true
