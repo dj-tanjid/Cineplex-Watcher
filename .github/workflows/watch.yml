@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 12            # Uncomment after old runs backlog is cleared
+    timeout-minutes: 14
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -90,7 +90,7 @@ jobs:
 
           if [ "$USE_CF" = "true" ]; then
             if wait "$DOCKER_PID"; then
-              docker run -d -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
+              docker run -d --name cf-solver -p 8000:8000 ghcr.io/sarperavci/cloudflarebypassforscraping:latest
               for i in $(seq 1 15); do
                 curl -sf http://localhost:8000/docs >/dev/null && break || sleep 1
               done
@@ -105,6 +105,10 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
+
+      - name: Print Cloudflare solver logs on failure
+        if: failure()
+        run: docker logs --tail 50 cf-solver || true
 
       - name: Save updated config.json (if changed via Telegram)
         if: always()
