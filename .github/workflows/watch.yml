@@ -105,6 +105,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PROXY_URLS: ${{ secrets.PROXY_URLS }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python cineplex_watcher.py
 
       - name: Print Cloudflare solver logs on failure
