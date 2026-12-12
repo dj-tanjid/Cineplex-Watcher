@@ -1440,7 +1440,7 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
 
                             # Give a proven proxy 1 grace retry on transient timeouts/resets
                             if (
-                                active_proxy_successes > 0
+                                (active_proxy_successes > 0 or active_proxy == last_good_proxy)
                                 and not hard_block
                                 and active_proxy_strikes <= PROVEN_PROXY_GRACE_RETRIES
                             ):
