@@ -5,8 +5,25 @@
   "notify_interval_minutes": 5,
   "fast_poll_interval_seconds": 25,
   "fast_poll_duration_seconds": 510,
-  "use_cf_solver": true,
+  "use_cf_solver": false,
   "movie_page_fallback": true,
+  "proxies": [
+    "socks5://115.127.69.169:12332",
+    "socks5://202.44.106.141:1080",
+    "socks5://61.247.178.146:1080",
+    "socks5://115.127.53.114:1080",
+    "socks5://202.91.41.102:1080",
+    "socks5://163.47.37.190:1080",
+    "socks5://103.9.185.113:1080",
+    "socks5://203.76.123.6:1080",
+    "http://115.127.31.66:8080",
+    "socks4://202.5.50.151:1080",
+    "socks4://182.160.101.193:9090",
+    "socks4://123.200.15.226:1080",
+    "socks4://202.40.179.18:4145",
+    "socks5://118.179.205.174:2080",
+    "socks5://220.158.232.118:1080"
+  ],
   "_branch_codes": "BSC, SS, SKS, SNY, BMM, BLI, CPU, NRG, FLS",
   "watches": [
     {
