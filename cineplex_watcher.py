@@ -7,6 +7,9 @@ Features:
   /movies/<slug> using preset date tabs and the hidden custom date picker.
 - Per-date Coming Soon handling so advance pre-booking drops on future dates
   are never skipped even if Today still says "Bookings open closer to release".
+- Blind-run detection: logs exact HTTP status/title on blocks/outages, fails CI
+  after 3 consecutive all-error cycles so debug artifacts upload, and sends a
+  throttled Telegram alert (every 30m) instead of failing silently.
 - Fast live-drop polling mode (re-checks every ~25s inside a single CI job),
   normal single-check mode, or true 24/7 --continuous mode for local PC/VPS.
 - Cloudflare bypass via local Docker solver with Playwright Stealth fallback.
@@ -47,6 +50,8 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 VIEWPORT = {"width": 1920, "height": 1080}
 MAX_CONCURRENT_TABS = 4
+MAX_CONSECUTIVE_FAILED_CYCLES_CI = 3
+BLIND_ALERT_COOLDOWN_SEC = 1800  # 30 minutes
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -443,21 +448,29 @@ def sync_commands_cli() -> None:
 def get_cloudflare_clearance(url: str) -> dict | None:
     log.info(f"Requesting Cloudflare clearance from {SOLVER_URL}...")
     query = urllib.parse.urlencode({"url": url})
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            with urllib.request.urlopen(f"{SOLVER_URL}?{query}", timeout=60) as resp:
+            with urllib.request.urlopen(f"{SOLVER_URL}?{query}", timeout=45) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     log.info("Obtained Cloudflare clearance cookies.")
                     return data
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore").strip()[:240]
+            except Exception:
+                pass
+            log.warning(f"Solver attempt {attempt + 1}/2 failed: HTTP {e.code} {e.reason} | {body}")
         except urllib.error.URLError as e:
             if isinstance(e.reason, ConnectionRefusedError):
                 log.warning("CF solver not running on localhost:8000. Falling back to browser.")
                 return None
-            log.warning(f"Solver attempt {attempt + 1}/3 failed: {e}")
+            log.warning(f"Solver attempt {attempt + 1}/2 failed: {e}")
         except Exception as e:
-            log.warning(f"Solver attempt {attempt + 1}/3 failed: {e}")
-        time.sleep(4)
+            log.warning(f"Solver attempt {attempt + 1}/2 failed: {e}")
+        if attempt == 0:
+            time.sleep(3)
     return None
 
 
@@ -520,9 +533,14 @@ async def dismiss_popups(page) -> None:
 
 
 async def wait_past_cloudflare(page, label: str) -> None:
-    if "Just a moment" in await page.title():
-        log.info(f"[{label}] Cloudflare challenge in browser. Waiting...")
-        await page.wait_for_function("document.title !== 'Just a moment...'", timeout=45000)
+    title = (await page.title()).strip()
+    low = title.lower()
+    if "just a moment" in low or "checking your browser" in low:
+        log.info(f"[{label}] Cloudflare JS challenge ({title!r}). Waiting...")
+        await page.wait_for_function(
+            "() => !/just a moment|checking your browser/i.test(document.title)",
+            timeout=45000,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -532,8 +550,13 @@ async def wait_past_cloudflare(page, label: str) -> None:
 async def discover_movie_url(page, movie_title: str) -> str | None:
     """Scrapes /movies links to locate the actual slug if derived slug 404s."""
     try:
-        await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=30000)
+        resp = await page.goto(MOVIES_URL, wait_until="domcontentloaded", timeout=30000)
         await wait_past_cloudflare(page, f"discover:{movie_title}")
+        status = resp.status if resp else 0
+        if status >= 400:
+            title = await page.title()
+            log.warning(f"[movie-fallback] /movies returned HTTP {status} (title={title!r})")
+            return None
         await page.wait_for_timeout(1500)
         links = await page.evaluate(
             """() => Array.from(document.querySelectorAll('a[href*="/movies/"]'))
@@ -709,8 +732,17 @@ async def check_movie_page_group(
             await page.wait_for_timeout(1200)
             await dismiss_popups(page)
 
-            # Verify #showtimes exists; if 404 or missing, try discovering actual slug
-            page_ok = bool(resp and resp.status < 400)
+            status_code = resp.status if resp else 0
+            page_title = (await page.title()).strip()
+
+            # Hard block or server outage: do NOT misreport as "Movie page not live yet"
+            if status_code in (403, 429) or status_code >= 500 or "attention required" in page_title.lower():
+                raise RuntimeError(
+                    f"Blocked/error HTTP {status_code} on {movie_url} (title={page_title!r})"
+                )
+
+            # Verify #showtimes exists; only try slug discovery on 404 or missing #showtimes
+            page_ok = 200 <= status_code < 400
             if page_ok:
                 try:
                     await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
@@ -718,15 +750,23 @@ async def check_movie_page_group(
                     page_ok = False
 
             if not page_ok and not explicit_slug:
-                log.info(f"[{movie_title}] Direct slug {movie_url} unavailable; searching /movies...")
+                log.info(
+                    f"[{movie_title}] Direct slug {movie_url} returned HTTP {status_code} "
+                    f"(title={page_title!r}); searching /movies..."
+                )
                 discovered = await discover_movie_url(page, movie_title)
                 if discovered:
                     movie_url = discovered
                     slug_cache[cache_key] = movie_url
-                    await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+                    resp2 = await page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
                     await wait_past_cloudflare(page, movie_title)
                     await page.wait_for_timeout(1200)
                     await dismiss_popups(page)
+                    s2 = resp2.status if resp2 else 0
+                    if s2 in (403, 429) or s2 >= 500:
+                        raise RuntimeError(
+                            f"Blocked/error HTTP {s2} on {movie_url} (title={(await page.title()).strip()!r})"
+                        )
                     try:
                         await page.locator("#showtimes").wait_for(state="visible", timeout=10000)
                         page_ok = True
@@ -734,7 +774,7 @@ async def check_movie_page_group(
                         page_ok = False
 
             if not page_ok:
-                log.info(f"[{movie_title}] Movie page not live yet.")
+                log.info(f"[{movie_title}] Movie page not live yet (HTTP {status_code}).")
                 return [(w, False, [], movie_url) for w in watches_for_movie]
 
             slug_cache[cache_key] = movie_url
@@ -790,11 +830,24 @@ async def get_available_showtimes_dates(context) -> set[tuple[str, str]]:
     page = await context.new_page()
     try:
         await apply_stealth_to_page(page)
-        await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
+        resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
         await wait_past_cloudflare(page, "showtimes-probe")
         await page.wait_for_timeout(1200)
         await dismiss_popups(page)
-        await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+
+        status_code = resp.status if resp else 0
+        page_title = (await page.title()).strip()
+        if status_code >= 400 or "attention required" in page_title.lower():
+            raise RuntimeError(
+                f"HTTP {status_code} on {HOME_URL} (title={page_title!r}, url={page.url})"
+            )
+
+        try:
+            await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+        except Exception as e:
+            raise RuntimeError(
+                f"button.pick missing (HTTP {status_code}, title={page_title!r}, url={page.url}): {e}"
+            ) from e
 
         raw = await page.evaluate(
             """() => Array.from(document.querySelectorAll('button.pick')).map(b =>
@@ -840,10 +893,17 @@ async def check_date_group(
         page = await context.new_page()
         try:
             await apply_stealth_to_page(page)
-            await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
+            resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
             await wait_past_cloudflare(page, date_str)
             await page.wait_for_timeout(1500)
             await dismiss_popups(page)
+
+            status_code = resp.status if resp else 0
+            page_title = (await page.title()).strip()
+            if status_code >= 400 or "attention required" in page_title.lower():
+                raise RuntimeError(
+                    f"HTTP {status_code} on {HOME_URL} (title={page_title!r}, url={page.url})"
+                )
 
             # Wait for schedule picker buttons to finish hydrating
             await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
@@ -987,6 +1047,9 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
 
     start_time = time.time()
     any_errors = False
+    successful_cycles = 0
+    consecutive_failed_cycles = 0
+    last_error_summary = ""
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -1007,6 +1070,8 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
         try:
             while True:
                 cycle_num += 1
+                cycle_had_error = False
+
                 if cycle_num > 1 or continuous:
                     config = load_config()
                     process_telegram_commands(config)
@@ -1082,8 +1147,10 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                                 )
                             dates_to_scrape = filtered_dates
                         except Exception as e:
-                            log.error(f"Showtimes date probe failed: {e!r}")
+                            log.error(f"Showtimes date probe failed: {e}")
                             any_errors = True
+                            cycle_had_error = True
+                            last_error_summary = str(e)
                             if allow_movie_fallback:
                                 for w_list in dates_to_scrape.values():
                                     fallback_watches.extend(w_list)
@@ -1097,8 +1164,10 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                         date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
                         for outcome in date_outcomes:
                             if isinstance(outcome, Exception):
-                                log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
+                                log.error(f"Date check task failed: {outcome}")
                                 any_errors = True
+                                cycle_had_error = True
+                                last_error_summary = str(outcome)
                                 continue
                             res_list, fb_list = outcome
                             all_results.extend(res_list)
@@ -1128,10 +1197,18 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                     movie_outcomes = await asyncio.gather(*movie_tasks, return_exceptions=True)
                     for outcome in movie_outcomes:
                         if isinstance(outcome, Exception):
-                            log.error(f"Movie-page check failed: {outcome!r}", exc_info=outcome)
+                            log.error(f"Movie-page check failed: {outcome}")
                             any_errors = True
+                            cycle_had_error = True
+                            last_error_summary = str(outcome)
                             continue
                         all_results.extend(outcome)
+
+                if cycle_had_error and not all_results:
+                    consecutive_failed_cycles += 1
+                else:
+                    successful_cycles += 1
+                    consecutive_failed_cycles = 0
 
                 # Send Telegram alerts immediately for any bookable watch
                 global_notify = is_enabled(config.get("notifications", True))
@@ -1168,6 +1245,14 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
 
                 save_notify_state(notify_state)
 
+                # Fail fast in CI if Star Cineplex / Cloudflare is blocking every attempt
+                if not continuous and consecutive_failed_cycles >= MAX_CONSECUTIVE_FAILED_CYCLES_CI:
+                    log.error(
+                        f"Stopping early after {consecutive_failed_cycles} consecutive failed cycles. "
+                        f"Last error: {last_error_summary}"
+                    )
+                    break
+
                 if continuous:
                     # Responsive sleep: poll Telegram commands every 5s between scrapes
                     sleep_until = time.time() + poll_interval
@@ -1187,7 +1272,23 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
         finally:
             await browser.close()
 
-    if any_errors and mode != "fast" and not continuous:
+    # Alert & fail the job if the entire run was blind (0 successful cycles)
+    if not continuous and any_errors and (successful_cycles == 0 or mode != "fast"):
+        now = time.time()
+        last_blind_alert = float(notify_state.get("_blind_run_alert", 0))
+        if (
+            is_enabled(config.get("notifications", True))
+            and (now - last_blind_alert) >= BLIND_ALERT_COOLDOWN_SEC
+        ):
+            alert = (
+                "⚠️ Cineplex Watcher could not reach starcineplex.com\n"
+                f"Successful cycles: {successful_cycles}/{cycle_num}\n"
+                f"Error: {last_error_summary[:300]}\n\n"
+                "Check the GitHub Actions log & debug-dump artifact."
+            )
+            if send_telegram_message(alert):
+                notify_state["_blind_run_alert"] = now
+                save_notify_state(notify_state)
         sys.exit(1)
 
 
