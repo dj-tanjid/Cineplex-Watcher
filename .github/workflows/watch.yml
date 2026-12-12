@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # timeout-minutes: 12            # Uncomment after old runs backlog is cleared
+    timeout-minutes: 12            # Uncomment after old runs backlog is cleared
     steps:
       - name: Checkout
         uses: actions/checkout@v7
