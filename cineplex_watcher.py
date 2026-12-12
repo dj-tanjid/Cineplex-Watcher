@@ -2,9 +2,11 @@
 Star Cineplex watcher for starcineplex.com/showtimes + /movies/<slug> fallback.
 
 Features:
-- Async multi-tab Playwright scraping (checks multiple dates in parallel on
-  /showtimes, and automatically falls back to /movies/<slug> with the custom
-  date picker for advance pre-booking dates or Coming Soon titles).
+- Single-tab /showtimes date probe (when watching multiple dates) to avoid
+  wasted parallel page loads on unscheduled dates, with automatic fallback to
+  /movies/<slug> using preset date tabs and the hidden custom date picker.
+- Per-date Coming Soon handling so advance pre-booking drops on future dates
+  are never skipped even if Today still says "Bookings open closer to release".
 - Fast live-drop polling mode (re-checks every ~25s inside a single CI job),
   normal single-check mode, or true 24/7 --continuous mode for local PC/VPS.
 - Cloudflare bypass via local Docker solver with Playwright Stealth fallback.
@@ -53,6 +55,11 @@ USER_AGENTS = [
 
 ALL_BRANCHES = ["BSC", "SS", "SKS", "SNY", "BMM", "CPU", "NRG", "BLI", "FLS"]
 DHAKA_BRANCHES = ["BSC", "SS", "SKS", "SNY", "BMM", "CPU"]
+
+MONTH_ABBRS = {
+    "jan", "feb", "mar", "apr", "may", "jun",
+    "jul", "aug", "sep", "oct", "nov", "dec",
+}
 
 VENUE_MAP = {
     "bashundhara shopping mall, panthapath": "BSC",
@@ -681,6 +688,7 @@ async def check_movie_page_group(
     """
     Opens one tab for /movies/<slug>, selects each watched date (via preset tab
     or hidden <input type="date">), and matches bookable stubs per branch.
+    Always checks every watched date rather than exiting early on the default Today tab.
     """
     results: list[tuple[dict, bool, list[str], str]] = []
     cache_key = movie_title.lower()
@@ -732,12 +740,6 @@ async def check_movie_page_group(
             slug_cache[cache_key] = movie_url
             booking_link = f"{movie_url}#showtimes"
 
-            # Fast Coming Soon exit before clicking dates
-            initial_text = await page.locator("#showtimes").inner_text()
-            if "bookings open closer to release" in initial_text.lower():
-                log.info(f"[{movie_title}] Coming Soon ('Bookings open closer to release').")
-                return [(w, False, [], booking_link) for w in watches_for_movie]
-
             by_date: dict[str, list[dict]] = defaultdict(list)
             for w in watches_for_movie:
                 by_date[w["date"]].append(w)
@@ -777,8 +779,43 @@ async def check_movie_page_group(
 
 
 # ---------------------------------------------------------------------------
-# Primary Showtimes Scraper (/showtimes) with automatic movie-page fallback
+# Primary Showtimes Scraper (/showtimes) with single-tab probe + fallback
 # ---------------------------------------------------------------------------
+
+async def get_available_showtimes_dates(context) -> set[tuple[str, str]]:
+    """
+    Loads /showtimes once on a single tab and returns the set of available
+    (day_without_leading_zero, month_short_lower) tuples, e.g. {('12', 'dec')}.
+    """
+    page = await context.new_page()
+    try:
+        await apply_stealth_to_page(page)
+        await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
+        await wait_past_cloudflare(page, "showtimes-probe")
+        await page.wait_for_timeout(1200)
+        await dismiss_popups(page)
+        await page.locator("button.pick").first.wait_for(state="visible", timeout=15000)
+
+        raw = await page.evaluate(
+            """() => Array.from(document.querySelectorAll('button.pick')).map(b =>
+                Array.from(b.querySelectorAll('span')).map(s => s.textContent.trim())
+            )"""
+        )
+
+        found: set[tuple[str, str]] = set()
+        for spans in raw:
+            nums = [s.lstrip("0") or "0" for s in spans if re.fullmatch(r"\d{1,2}", s)]
+            months = [s.lower() for s in spans if s.lower() in MONTH_ABBRS]
+            if nums and months:
+                found.add((nums[0], months[0]))
+        return found
+    except Exception as e:
+        log.error(f"[showtimes-probe] Error: {e}")
+        await save_debug_async(page, "error_showtimes_probe")
+        raise
+    finally:
+        await page.close()
+
 
 async def check_date_group(
     context,
@@ -1019,21 +1056,53 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                 all_results: list[tuple[dict, bool, list[str], str]] = []
                 fallback_watches: list[dict] = list(direct_movie_watches)
 
-                # Phase 1: Parallel /showtimes date checks
+                # Phase 1: Single-tab /showtimes probe (when >1 date) + parallel date checks
                 if showtimes_by_date:
-                    date_tasks = [
-                        check_date_group(context, sem, date_str, w_list, allow_movie_fallback)
-                        for date_str, w_list in showtimes_by_date.items()
-                    ]
-                    date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
-                    for outcome in date_outcomes:
-                        if isinstance(outcome, Exception):
-                            log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
+                    dates_to_scrape = dict(showtimes_by_date)
+                    if len(dates_to_scrape) > 1:
+                        try:
+                            avail_dates = await get_available_showtimes_dates(context)
+                            filtered_dates: dict[str, list[dict]] = {}
+                            unscheduled: list[str] = []
+
+                            for d_str, w_list in dates_to_scrape.items():
+                                dt = datetime.date.fromisoformat(d_str)
+                                key = (str(dt.day), dt.strftime("%b").lower())
+                                if key in avail_dates:
+                                    filtered_dates[d_str] = w_list
+                                else:
+                                    unscheduled.append(d_str)
+                                    if allow_movie_fallback:
+                                        fallback_watches.extend(w_list)
+
+                            if unscheduled:
+                                action = "routing to /movies/<slug>" if allow_movie_fallback else "skipping"
+                                log.info(
+                                    f"Probe: {', '.join(sorted(unscheduled))} not on /showtimes yet -> {action}."
+                                )
+                            dates_to_scrape = filtered_dates
+                        except Exception as e:
+                            log.error(f"Showtimes date probe failed: {e!r}")
                             any_errors = True
-                            continue
-                        res_list, fb_list = outcome
-                        all_results.extend(res_list)
-                        fallback_watches.extend(fb_list)
+                            if allow_movie_fallback:
+                                for w_list in dates_to_scrape.values():
+                                    fallback_watches.extend(w_list)
+                            dates_to_scrape = {}
+
+                    if dates_to_scrape:
+                        date_tasks = [
+                            check_date_group(context, sem, date_str, w_list, allow_movie_fallback)
+                            for date_str, w_list in dates_to_scrape.items()
+                        ]
+                        date_outcomes = await asyncio.gather(*date_tasks, return_exceptions=True)
+                        for outcome in date_outcomes:
+                            if isinstance(outcome, Exception):
+                                log.error(f"Date check task failed: {outcome!r}", exc_info=outcome)
+                                any_errors = True
+                                continue
+                            res_list, fb_list = outcome
+                            all_results.extend(res_list)
+                            fallback_watches.extend(fb_list)
 
                 # Phase 2: Parallel /movies/<slug> checks (grouped by unique movie)
                 if fallback_watches:
