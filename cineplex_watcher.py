@@ -2,10 +2,14 @@
 Star Cineplex ticket availability watcher for GitHub Actions and local PCs.
 
 Highlights:
-- Parallel TCP proxy probing with sticky `_last_good_proxy` persistence.
-- 1-retry grace for proven proxies on transient timeouts before failover.
+- Parallel TCP proxy probing (8s window) with 1 automatic TCP retry for the
+  saved `_last_good_proxy` on high-latency runners.
+- 1-retry grace for proven proxies (including `_last_good_proxy` on Cycle #1)
+  on transient timeouts/resets before failover.
 - Persistent per-run `failed_proxies` exclusion (no reset on success).
-- Fast 5-second non-full-page debug screenshot capture to avoid stalls.
+- Proxy bandwidth & socket optimization: blocks non-essential media/fonts and
+  third-party analytics/font domains while keeping all Star Cineplex & CF calls.
+- Fast 5-second non-full-page debug screenshot capture to avoid failover stalls.
 - Single-tab `/showtimes` date probing + `/movies/<slug>` fallback with
   per-date Coming Soon checks and hidden `<input type="date">` support.
 - Telegram remote commands (/status, /list, /add, /remove, /clear, /mute,
@@ -45,11 +49,23 @@ VIEWPORT = {"width": 1920, "height": 1080}
 MAX_CONCURRENT_TABS = 4
 MAX_CONSECUTIVE_FAILED_CYCLES_CI = 3
 BLIND_ALERT_COOLDOWN_SEC = 1800  # 30 minutes
-PROXY_TCP_CHECK_TIMEOUT_SEC = 5.0
+PROXY_TCP_CHECK_TIMEOUT_SEC = 8.0
+LAST_GOOD_PROXY_TCP_RETRY_DELAY_SEC = 1.0
+LAST_GOOD_PROXY_TCP_RETRY_TIMEOUT_SEC = 5.0
 PROVEN_PROXY_GRACE_RETRIES = 1
 PROVEN_PROXY_RETRY_DELAY_SEC = 5.0
 DEBUG_SCREENSHOT_TIMEOUT_MS = 5000
 DEBUG_HTML_TIMEOUT_SEC = 5.0
+
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font", "beacon", "csp_report"})
+BLOCKED_HOST_SUFFIXES = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "analytics.google.com",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "doubleclick.net",
+)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -172,7 +188,7 @@ def save_notify_state(state: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Proxy Discovery, Parallel TCP Probing & Failover Classification
+# Proxy Discovery, Parallel TCP Probing & Request Filtering
 # ---------------------------------------------------------------------------
 
 def mask_proxy(proxy_url: str | None) -> str:
@@ -198,6 +214,22 @@ def is_hard_block_error(error_text: str) -> bool:
             "err_tunnel_connection_failed",
         )
     )
+
+
+def should_abort_proxy_request(resource_type: str, url: str) -> bool:
+    """
+    Returns True for heavy media/font assets and non-essential third-party
+    telemetry/font domains so proxy sockets stay free for Star Cineplex & CF.
+    """
+    if (resource_type or "").lower() in BLOCKED_RESOURCE_TYPES:
+        return True
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in BLOCKED_HOST_SUFFIXES)
 
 
 def load_proxy_list(config: dict) -> list[str]:
@@ -285,10 +317,28 @@ async def probe_proxies_parallel(
 
     started = time.monotonic()
     results = await asyncio.gather(*(measure_proxy_tcp(p, timeout=timeout) for p in proxy_list))
-    elapsed = time.monotonic() - started
-
     alive = sorted(((p, ms) for p, ms in results if ms is not None), key=lambda x: x[1])
     latencies = dict(alive)
+
+    # Give the saved working proxy 1 dedicated TCP retry if it missed the initial sweep
+    if last_good_proxy and last_good_proxy in proxy_list and last_good_proxy not in latencies:
+        log.info(
+            f"Last working proxy {mask_proxy(last_good_proxy)} missed initial {timeout:.0f}s TCP probe; "
+            f"retrying once ({LAST_GOOD_PROXY_TCP_RETRY_TIMEOUT_SEC:.0f}s timeout)..."
+        )
+        await asyncio.sleep(LAST_GOOD_PROXY_TCP_RETRY_DELAY_SEC)
+        _, retry_ms = await measure_proxy_tcp(
+            last_good_proxy, timeout=LAST_GOOD_PROXY_TCP_RETRY_TIMEOUT_SEC
+        )
+        if retry_ms is not None:
+            latencies[last_good_proxy] = retry_ms
+            alive.append((last_good_proxy, retry_ms))
+            alive.sort(key=lambda x: x[1])
+            log.info(
+                f"Last working proxy {mask_proxy(last_good_proxy)} responded on TCP retry ({int(retry_ms)}ms)."
+            )
+
+    elapsed = time.monotonic() - started
 
     if last_good_proxy and last_good_proxy in latencies:
         ordered = [last_good_proxy] + [p for p, _ in alive if p != last_good_proxy]
@@ -697,12 +747,17 @@ async def build_browser_context(
     await apply_stealth_to_context(context)
 
     if pw_proxy:
-        await context.route(
-            "**/*",
-            lambda route: route.abort()
-            if route.request.resource_type in ("image", "media", "font")
-            else route.continue_(),
-        )
+        async def _handle_proxy_route(route) -> None:
+            try:
+                req = route.request
+                if should_abort_proxy_request(req.resource_type, req.url):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            except Exception:
+                pass
+
+        await context.route("**/*", _handle_proxy_route)
 
     log.info(f"Active browser context route: {mask_proxy(proxy_url)}")
     return context
@@ -1217,7 +1272,7 @@ async def select_next_context(
         if candidate in failed_proxies:
             continue
         if verify_tcp:
-            _, latency = await measure_proxy_tcp(candidate, timeout=3.0)
+            _, latency = await measure_proxy_tcp(candidate, timeout=4.0)
             if latency is None:
                 log.warning(f"Backup proxy dropped since initial probe: {mask_proxy(candidate)}")
                 failed_proxies.add(candidate)
@@ -1437,10 +1492,11 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                         if proxy_list and active_proxy:
                             active_proxy_strikes += 1
                             hard_block = is_hard_block_error(cycle_error_text)
+                            is_proven = active_proxy_successes > 0 or active_proxy == last_good_proxy
 
-                            # Give a proven proxy 1 grace retry on transient timeouts/resets
+                            # Give a proven or saved last-good proxy 1 grace retry on transient errors
                             if (
-                                (active_proxy_successes > 0 or active_proxy == last_good_proxy)
+                                is_proven
                                 and not hard_block
                                 and active_proxy_strikes <= PROVEN_PROXY_GRACE_RETRIES
                             ):
@@ -1469,6 +1525,8 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                             if notify_state.get("_last_good_proxy") == active_proxy:
                                 notify_state.pop("_last_good_proxy", None)
                                 save_notify_state(notify_state)
+                            if last_good_proxy == active_proxy:
+                                last_good_proxy = None
 
                             await context.close()
                             context = None
@@ -1509,6 +1567,7 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                         # Intentionally do NOT clear failed_proxies here so broken proxies stay skipped.
                         if active_proxy and notify_state.get("_last_good_proxy") != active_proxy:
                             notify_state["_last_good_proxy"] = active_proxy
+                            last_good_proxy = active_proxy
                             log.info(f"Saved last working proxy: {mask_proxy(active_proxy)}")
 
                     # Dispatch Telegram alerts for newly bookable watches
