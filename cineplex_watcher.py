@@ -13,7 +13,7 @@ Highlights:
 - Single-tab `/showtimes` date probing + `/movies/<slug>` fallback with
   per-date Coming Soon checks and hidden `<input type="date">` support.
 - Telegram remote commands (/status, /list, /add, /remove, /clear, /mute,
-  /unmute, /pause, /resume, /mode, /help) and throttled blind-run alerts.
+  /unmute, /pause, /resume, /mode, /help).
 """
 
 import asyncio
@@ -48,7 +48,6 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VIEWPORT = {"width": 1920, "height": 1080}
 MAX_CONCURRENT_TABS = 4
 MAX_CONSECUTIVE_FAILED_CYCLES_CI = 3
-BLIND_ALERT_COOLDOWN_SEC = 1800  # 30 minutes
 PROXY_TCP_CHECK_TIMEOUT_SEC = 8.0
 LAST_GOOD_PROXY_TCP_RETRY_DELAY_SEC = 1.0
 LAST_GOOD_PROXY_TCP_RETRY_TIMEOUT_SEC = 5.0
@@ -1631,23 +1630,12 @@ async def run_check_async(continuous: bool = False, force_headless: bool = False
                 await context.close()
             await browser.close()
 
-    # Alert & fail CI if every cycle failed (or any error occurred in normal mode)
+    # Fail CI (without sending Telegram error alerts) if every cycle failed or normal mode errored
     if not continuous and any_errors and (successful_cycles == 0 or mode != "fast"):
-        now = time.time()
-        last_blind = float(notify_state.get("_blind_run_alert", 0))
-        if (
-            is_enabled(config.get("notifications", True))
-            and (now - last_blind) >= BLIND_ALERT_COOLDOWN_SEC
-        ):
-            alert = (
-                "⚠️ Cineplex Watcher could not reach starcineplex.com\n"
-                f"Successful cycles: {successful_cycles}/{cycle_num}\n"
-                f"Error: {last_error_summary[:300]}\n\n"
-                "Check the GitHub Actions log & debug-dump artifact."
-            )
-            if send_telegram_message(alert):
-                notify_state["_blind_run_alert"] = now
-                save_notify_state(notify_state)
+        log.error(
+            f"Run failed ({successful_cycles}/{cycle_num} successful cycles). "
+            f"Last error: {last_error_summary}"
+        )
         sys.exit(1)
 
 
