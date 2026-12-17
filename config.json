@@ -89,6 +89,76 @@
       "movie": "Avengers: Doomsday",
       "venue_link_text": "SS",
       "date": "2026-12-19"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-20"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-20"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-20"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-20"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-20"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "BSC",
+      "date": "2026-12-21"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SKS",
+      "date": "2026-12-21"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SNY",
+      "date": "2026-12-21"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "CPU",
+      "date": "2026-12-21"
+    },
+    {
+      "status": "enabled",
+      "notifications": "enabled",
+      "movie": "Avengers: Doomsday",
+      "venue_link_text": "SS",
+      "date": "2026-12-21"
     }
   ]
 }
