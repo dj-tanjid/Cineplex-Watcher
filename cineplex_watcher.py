@@ -507,17 +507,51 @@ def handle_remove_command(config: dict, arg_str: str) -> tuple[bool, str]:
     target = arg_str.strip()
     watches = config.get("watches", [])
     if not target:
-        return False, "❌ Provide an index from /list or a movie name (e.g. /remove 2)."
+        return False, (
+            "❌ Specify an index, date, branch, or movie name.\n"
+            "Examples:\n"
+            "/remove 2  or  /remove 1, 3\n"
+            "/remove 2026-12-20, 2026-12-21\n"
+            "/remove Avengers | 2026-12-20, 2026-12-21"
+        )
 
-    if target.isdigit():
-        pos = int(target) - 1
-        if 0 <= pos < len(watches):
-            item = watches.pop(pos)
-            return True, f"🗑️ Removed: {item['movie']} | {item['venue_link_text']} | {item['date']}"
-        return False, f"❌ No watch at #{target}. Run /list to check numbers."
+    # 1. Single or comma-separated list numbers (e.g. /remove 2 or /remove 1, 3, 5)
+    if "|" not in target:
+        raw_tokens = [t.strip() for t in target.split(",") if t.strip()]
+        if raw_tokens and all(t.isdigit() for t in raw_tokens):
+            indices = sorted({int(t) - 1 for t in raw_tokens})
+            invalid = [str(i + 1) for i in indices if not (0 <= i < len(watches))]
+            if invalid:
+                return False, f"❌ Invalid item number(s): {', '.join(invalid)}. Run /list to check numbers."
+            to_drop = set(indices)
+            removed_items = [w for idx, w in enumerate(watches) if idx in to_drop]
+            config["watches"] = [w for idx, w in enumerate(watches) if idx not in to_drop]
+            if len(removed_items) == 1:
+                item = removed_items[0]
+                return True, f"🗑️ Removed: {item['movie']} | {item['venue_link_text']} | {item['date']}"
+            return True, f"🗑️ Removed {len(removed_items)} watch(es) (#{', #'.join(str(i + 1) for i in indices)})."
+
+    # 2. Filter by date(s), branch code(s), movie name, or '|' combinations
+    def token_matches_watch(tok: str, watch: dict) -> bool:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", tok):
+            return watch.get("date") == tok
+        if tok.upper() in ALL_BRANCHES:
+            return normalize_branch(watch.get("venue_link_text", "")) == tok.upper()
+        return tok.lower() in watch.get("movie", "").lower()
+
+    and_groups = [
+        [t.strip() for t in group.split(",") if t.strip()]
+        for group in target.split("|")
+        if group.strip()
+    ]
+    if not and_groups:
+        return False, "❌ Nothing valid to match."
+
+    def watch_matches_all(watch: dict) -> bool:
+        return all(any(token_matches_watch(tok, watch) for tok in group) for group in and_groups)
 
     before = len(watches)
-    config["watches"] = [w for w in watches if target.lower() not in w["movie"].lower()]
+    config["watches"] = [w for w in watches if not watch_matches_all(w)]
     removed = before - len(config["watches"])
     if removed == 0:
         return False, f"❌ No watches matched '{target}'."
