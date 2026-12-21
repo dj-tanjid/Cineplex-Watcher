@@ -1,6 +1,6 @@
 {
   "status": "enabled",
-  "notifications": "disabled",
+  "notifications": "enabled",
   "mode": "fast",
   "notify_interval_minutes": 5,
   "fast_poll_interval_seconds": 25,
@@ -58,41 +58,6 @@
   ],
   "_branch_codes": "BSC, SS, SKS, SNY, BMM, BLI, CPU, NRG, FLS",
   "watches": [
-    {
-      "status": "enabled",
-      "notifications": "enabled",
-      "movie": "Avengers: Doomsday",
-      "venue_link_text": "BSC",
-      "date": "2026-12-24"
-    },
-    {
-      "status": "enabled",
-      "notifications": "enabled",
-      "movie": "Avengers: Doomsday",
-      "venue_link_text": "SKS",
-      "date": "2026-12-24"
-    },
-    {
-      "status": "enabled",
-      "notifications": "enabled",
-      "movie": "Avengers: Doomsday",
-      "venue_link_text": "SNY",
-      "date": "2026-12-24"
-    },
-    {
-      "status": "enabled",
-      "notifications": "enabled",
-      "movie": "Avengers: Doomsday",
-      "venue_link_text": "CPU",
-      "date": "2026-12-24"
-    },
-    {
-      "status": "enabled",
-      "notifications": "enabled",
-      "movie": "Avengers: Doomsday",
-      "venue_link_text": "SS",
-      "date": "2026-12-24"
-    },
     {
       "status": "enabled",
       "notifications": "enabled",
