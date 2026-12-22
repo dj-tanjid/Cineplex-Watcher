@@ -1,6 +1,6 @@
 <div align="center">
 
-# Cineplex Watcher
+# :clapper: Cineplex Watcher
 
 <p align="center">
   <b>Automated Star Cineplex Bangladesh ticket availability monitor with Telegram bot remote control and resilient proxy failover.</b><br>
@@ -19,7 +19,7 @@
 
 ---
 
-## ðŸŒŸ Features & Architecture
+## :star2: Features & Architecture
 
 * **Dual-Stage Scraping Engine (`/showtimes` + `/movies/<slug>` Fallback):** Runs a fast single-tab `/showtimes` date probe to see which dates are live on the main schedule, then automatically routes unscheduled or advance pre-booking dates to `/movies/<slug>` using preset date tabs and the hidden `<input type="date">` custom picker. Per-date `"Coming Soon"` handling ensures future pre-booking drops are never skipped even if Today still says *"Bookings open closer to release."*
 * **Cloudflare WAF Mitigation & Resilient Bangladesh Proxy Pool:** Routes browser traffic through a curated pool of High Anonymous Bangladesh HTTPS/SOCKS proxies (or optional private residential proxies via GitHub Secrets) to bypass Cloudflare `403` datacenter IP blocks on GitHub Actions runners.
@@ -31,7 +31,7 @@
 
 ---
 
-## ðŸ¢ Supported Branches
+## :office: Supported Branches
 
 Use these branch codes in `config.json` or with the `/add` Telegram command:
 
@@ -51,9 +51,9 @@ Use these branch codes in `config.json` or with the `/add` Telegram command:
 
 ---
 
-## ðŸ¤– Telegram Bot Commands
+## :robot: Telegram Bot Commands
 
-Control the watcher remotely from Telegram without touching GitHubâ€”changes are automatically committed to `config.json`:
+Control the watcher remotely from Telegram without touching GitHub—changes are automatically committed to `config.json`:
 
 | Command | Description |
 | :--- | :--- |
@@ -75,15 +75,15 @@ Control the watcher remotely from Telegram without touching GitHubâ€”change
 
 ---
 
-## ðŸš€ Setup & Deployment
+## :rocket: Setup & Deployment
 
 ### 1. Fork & Configure Secrets
 1. Fork this repository.
 2. Create a Telegram bot via [@BotFather](https://t.me/BotFather) and get your chat ID (e.g., via [@userinfobot](https://t.me/userinfobot)).
 3. Go to **Settings** &rarr; **Secrets and variables** &rarr; **Actions** and add:
-   * **`TELEGRAM_BOT_TOKEN`** â€” Your Telegram bot token.
-   * **`TELEGRAM_CHAT_ID`** â€” Your Telegram chat/user ID.
-   * **`PROXY_URL`** or **`PROXY_URLS`** *(Optional)* â€” Private Bangladesh residential proxy URL(s) (`http://USER:PASS@HOST:PORT`), which automatically take priority over `config.json` proxies.
+   * **`TELEGRAM_BOT_TOKEN`** — Your Telegram bot token.
+   * **`TELEGRAM_CHAT_ID`** — Your Telegram chat/user ID.
+   * **`PROXY_URL`** or **`PROXY_URLS`** *(Optional)* — Private Bangladesh residential proxy URL(s) (`http://USER:PASS@HOST:PORT`), which automatically take priority over `config.json` proxies.
 
 ### 2. Configure `config.json`
 Edit [`config.json`](./config.json) (or manage watches directly via Telegram `/add`):
@@ -141,14 +141,14 @@ python cineplex_watcher.py --continuous --headless
 
 <div align="center">
 
-â­ **Star this repository if it helped you grab opening-day tickets!**  
-Maintained with â¤ï¸ by [TanJid Creations](https://github.com/dj-tanjid)
+:star: **Star this repository if it helped you grab opening-day tickets!**  
+Maintained with :heart: by [TanJid Creations](https://github.com/dj-tanjid)
 
 </div>
 
 ---
 
-## License
+## :page_facing_up: License
 [![GNU GPLv3 Image](https://www.gnu.org/graphics/gplv3-127x51.png)](http://www.gnu.org/licenses/gpl-3.0.en.html)
 
 ```text
