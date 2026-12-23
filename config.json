@@ -1,6 +1,6 @@
 {
-  "status": "enabled",
-  "notifications": "disabled",
+  "status": "disabled",
+  "notifications": "enabled",
   "mode": "fast",
   "notify_interval_minutes": 5,
   "fast_poll_interval_seconds": 25,
